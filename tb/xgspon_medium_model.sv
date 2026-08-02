@@ -70,7 +70,24 @@ module xpm_fifo_axis #(
   output wire almost_empty_axis,input wire injectsbiterr_axis,injectdbiterr_axis,
   output wire sbiterr_axis,dbiterr_axis);
   localparam integer AW=$clog2(FIFO_DEPTH);
-  localparam integer PW=TDATA_WIDTH+TDATA_WIDTH/8+1;
+  // BUG FOUND AND FIXED during Stage R bring-up: this stub used to hardcode
+  // `m_axis_tuser=0` unconditionally (never storing s_axis_tuser at all),
+  // silently dropping the tuser field on every push/pop. Harmless to every
+  // consumer before Stage R (nothing needed more than one grant in flight
+  // per ONU, so no caller of this FIFO ever needed two DIFFERENT tuser-
+  // tagged entries live at once), but xgspon_onu_phy_encap.sv's BWmap
+  // admission scheduler (4 parallel TEqD pipeline slots, round-robined via
+  // `frame_cnt`, distinguished ONLY by `s_axis_fifo_bwmap_tuser`) genuinely
+  // depends on tuser surviving the round trip once a SECOND grant is queued
+  // for the same ONU while the first is still draining: with tuser pinned
+  // to 0, the second grant's own pipeline slot could never match
+  // `m_axis_fifo_bwmap_tuser==<its own slot>`, permanently stalling it
+  // behind an entry that never becomes ready again (confirmed empirically:
+  // `m_axis_fifo_bwmap_tuser` read back as 0 for a real, still-queued
+  // tuser=1 entry, ~34.7us after it was pushed, with fifo_tready stuck low
+  // the entire time). Fixed by actually storing/returning tuser through the
+  // FIFO's memory, matching real xpm_fifo_axis behavior.
+  localparam integer PW=TDATA_WIDTH+TDATA_WIDTH/8+1+TUSER_WIDTH;
   reg [PW-1:0] mem[0:FIFO_DEPTH-1];
   reg [AW:0] wbin=0,wgray=0,rbin=0,rgray=0;
   reg [AW:0] rgray_w1=0,rgray_w2=0,wgray_r1=0,wgray_r2=0;
@@ -87,7 +104,7 @@ module xpm_fifo_axis #(
   always @(posedge s_aclk) begin
     if(!s_aresetn) begin wbin<=0;wgray<=0;rgray_w1<=0;rgray_w2<=0;end
     else begin rgray_w1<=rgray;rgray_w2<=rgray_w1;
-      if(s_axis_tvalid&&s_axis_tready) begin mem[wbin[AW-1:0]]<={s_axis_tlast,s_axis_tkeep,s_axis_tdata};wbin<=wbin_next;wgray<=wgray_next;end end
+      if(s_axis_tvalid&&s_axis_tready) begin mem[wbin[AW-1:0]]<={s_axis_tuser,s_axis_tlast,s_axis_tkeep,s_axis_tdata};wbin<=wbin_next;wgray<=wgray_next;end end
   end
   always @(posedge m_aclk) begin
     if(!s_aresetn) begin rbin<=0;rgray<=0;wgray_r1<=0;wgray_r2<=0;end
@@ -95,8 +112,8 @@ module xpm_fifo_axis #(
       if(m_axis_tvalid&&m_axis_tready) begin rbin<=rbin_next;rgray<=rgray_next;end end
   end
   assign s_axis_tready=!full; assign m_axis_tvalid=!empty;
-  assign {m_axis_tlast,m_axis_tkeep,m_axis_tdata}=mem[rbin[AW-1:0]];
-  assign m_axis_tstrb=m_axis_tkeep; assign m_axis_tid=0;assign m_axis_tdest=0;assign m_axis_tuser=0;
+  assign {m_axis_tuser,m_axis_tlast,m_axis_tkeep,m_axis_tdata}=mem[rbin[AW-1:0]];
+  assign m_axis_tstrb=m_axis_tkeep; assign m_axis_tid=0;assign m_axis_tdest=0;
   assign prog_full_axis=full;assign almost_full_axis=full;assign prog_empty_axis=empty;assign almost_empty_axis=empty;
   assign wr_data_count_axis='0;assign rd_data_count_axis='0;assign sbiterr_axis=0;assign dbiterr_axis=0;
 endmodule

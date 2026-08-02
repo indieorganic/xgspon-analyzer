@@ -345,22 +345,37 @@ module tb_xgspon_system;
     .m_axi_awcache(onu2_awcache), .m_axi_awprot(onu2_awprot), .m_axi_awqos(onu2_awqos),
     .m_axi_arcache(onu2_arcache), .m_axi_arprot(onu2_arprot), .m_axi_arqos(onu2_arqos));
 
+  // Stage R gives ONU2's bus two concurrent accessors for the first time in
+  // this file: the background onu2_ds_monitor task (draining/re-arming RX)
+  // runs the whole time alongside the main Stage R thread's own onu2_axil_
+  // write calls (loading each round's random payload and re-arming TX) --
+  // Stage A only ever has one task touching any given DUT's bus at a time.
+  // Wrapping every transaction on this specific bus in a semaphore (once,
+  // centrally, here) avoids the two racing to drive the same
+  // onu2_awaddr/onu2_wdata/... regs. Uncontended (Stage A's own
+  // single-accessor usage), this is a zero-cost no-op -- it does not change
+  // Stage A's behavior.
+  semaphore onu2_axil_sem = new(1);
   task automatic onu2_axil_write(input [11:0] address, input [31:0] value);
     begin
+      onu2_axil_sem.get(1);
       @(posedge axi_aclk); onu2_awaddr<=address; onu2_wdata<=value; onu2_wstrb<=4'hf; onu2_awvalid<=1; onu2_wvalid<=1;
       while(!(onu2_awready && onu2_wready)) @(posedge axi_aclk);
       @(posedge axi_aclk); onu2_awvalid<=0; onu2_wvalid<=0;
       while(!onu2_bvalid) @(posedge axi_aclk);
       if (onu2_bresp != 0) begin $error("ONU2 AXIL write error at %h", address); errors++; end
+      onu2_axil_sem.put(1);
     end
   endtask
   task automatic onu2_axil_read(input [11:0] address, output [31:0] value);
     begin
+      onu2_axil_sem.get(1);
       @(posedge axi_aclk); onu2_araddr<=address; onu2_arvalid<=1;
       while(!onu2_arready) @(posedge axi_aclk);
       @(posedge axi_aclk); onu2_arvalid<=0;
       while(!onu2_rvalid) @(posedge axi_aclk); value=onu2_rdata;
       if (onu2_rresp != 0) begin $error("ONU2 AXIL read error at %h", address); errors++; end
+      onu2_axil_sem.put(1);
     end
   endtask
 
@@ -757,18 +772,30 @@ module tb_xgspon_system;
   // (8 allocations, 1 PLOAM message) -- verified by direct inspection to
   // already be correct/consistent, no overlay needed there.
   // Frame 1: ONU1's discovery/serial-number grant in allocation slot 0.
-  // Frame 2: ONU2's own discovery/serial-number grant, also in slot 0 (by
-  // frame 2, ONU1 has already left O2-3 via frame 1's own unmodified
-  // Assign_ONU-ID PLOAM content, so only ONU2 -- still in O2-3 -- admits it;
-  // see onu2_ds_connected's comment above for why no collision results).
-  // Both overlays unconditionally recompute the HLend HEC (byte 0..3) after
+  // Frame 2 and beyond (Stage R rounds): ONU2's own discovery/serial-number
+  // grant, also in slot 0. By frame 2, ONU1 has already left O2-3 via frame
+  // 1's own unmodified Assign_ONU-ID PLOAM content, so only ONU2 -- still in
+  // O2-3 -- admits it (see onu2_ds_connected's comment above for why no
+  // collision results). Frames 3+ (Stage R) reuse this EXACT same GRANT2_*
+  // shape for the same reason it still works: direct inspection of every
+  // line of ds_frame.hex (see report / SYSTEM_SIMULATION.md's "Stage R"
+  // section) confirms ONU2 never receives an Assign_ONU-ID anywhere in this
+  // file (no line's PLOAM content matches its VSSN 0x87654321), so it never
+  // leaves O2_SERIAL_NUMBER and keeps admitting Alloc-ID 0x3fff/DBRu=0/
+  // PLOAMu=1 discovery grants indefinitely -- unlike ONU1, which frame 2's
+  // own real Ranging_Time PLOAM (targeting its assigned ID 0x333) already
+  // advances all the way to O5_OPERATION, after which it would need a
+  // different "normal"-type grant (Alloc-ID = its own assigned ID, not
+  // 0x3fff) to admit anything further -- a separate, unexercised admission
+  // path Stage R deliberately does not attempt (see report for why).
+  // All overlays unconditionally recompute the HLend HEC (byte 0..3) after
   // any allocation-slot overlay, mirroring tb_xgspon_analyzer.sv's own
   // practice.
   task automatic apply_frame_overlay(input integer frame_number);
     logic [31:0] hlend_word, hlend_word_hec, alloc_hi, alloc_lo;
     logic [63:0] alloc_pre, alloc_hec;
     begin
-      if ((frame_number == 1) || (frame_number == 2)) begin
+      if (frame_number >= 1) begin
         if (frame_number == 1)
           alloc_pre = {GRANT_ALLOC_ID, GRANT_DBRU, GRANT_PLOAMU, GRANT_START_TIME,
                        GRANT_SIZE, GRANT_FWI, GRANT_PROFILE, 13'b0};
@@ -995,6 +1022,140 @@ module tb_xgspon_system;
       $display("[%0t] DBG onu2 us_fire alloc_id=%0h start_time=%0d grant_size=%0d",
                  $time, dut_onu2.u_onu_phy_encap.active_alloc_id,
                  dut_onu2.u_onu_phy_encap.active_start_time, dut_onu2.u_onu_phy_encap.active_grant_size);
+`ifdef DEBUG_STAGE_R
+  always @(posedge dut_onu2.tx_usrclk)
+    if (dut_onu2.ds_sop_tx)
+      $display("[%0t] DBG onu2 ds_sop_tx pulse: frame_cnt(before)=%0d", $time, dut_onu2.u_onu_phy_encap.frame_cnt);
+  always @(dut_onu2.u_onu_phy_encap.bwmap_state[0], dut_onu2.u_onu_phy_encap.bwmap_state[1],
+            dut_onu2.u_onu_phy_encap.bwmap_state[2], dut_onu2.u_onu_phy_encap.bwmap_state[3])
+    $display("[%0t] DBG onu2 bwmap_state = {%0d,%0d,%0d,%0d} block_cnt={%0d,%0d,%0d,%0d} fifo_tvalid=%0d fifo_tready=%0d fifo_tuser=%0d fifo_tdata=%014h",
+               $time,
+               dut_onu2.u_onu_phy_encap.bwmap_state[0], dut_onu2.u_onu_phy_encap.bwmap_state[1],
+               dut_onu2.u_onu_phy_encap.bwmap_state[2], dut_onu2.u_onu_phy_encap.bwmap_state[3],
+               dut_onu2.u_onu_phy_encap.bwmap_block_cnt[0], dut_onu2.u_onu_phy_encap.bwmap_block_cnt[1],
+               dut_onu2.u_onu_phy_encap.bwmap_block_cnt[2], dut_onu2.u_onu_phy_encap.bwmap_block_cnt[3],
+               dut_onu2.u_onu_phy_encap.m_axis_fifo_bwmap_tvalid,
+               dut_onu2.u_onu_phy_encap.m_axis_fifo_bwmap_tready,
+               dut_onu2.u_onu_phy_encap.m_axis_fifo_bwmap_tuser,
+               dut_onu2.u_onu_phy_encap.m_axis_fifo_bwmap_tdata);
+  always @(posedge dut_onu2.tx_usrclk)
+    if (dut_onu2.u_onu_phy_encap.bwmap_state[1] == 2)
+      $display("[%0t] DBG onu2 slot1-CNT-cycle: block_cnt1=%0d fifo_tvalid=%0d fifo_tready=%0d fifo_tuser=%0d us_fire=%0d",
+                 $time, dut_onu2.u_onu_phy_encap.bwmap_block_cnt[1],
+                 dut_onu2.u_onu_phy_encap.m_axis_fifo_bwmap_tvalid,
+                 dut_onu2.u_onu_phy_encap.m_axis_fifo_bwmap_tready,
+                 dut_onu2.u_onu_phy_encap.m_axis_fifo_bwmap_tuser,
+                 dut_onu2.u_onu_phy_encap.us_fire);
+  always @(posedge dut_onu2.tx_usrclk)
+    if (dut_onu2.u_onu_phy_encap.s_axis_fifo_bwmap_tvalid && dut_onu2.u_onu_phy_encap.s_axis_fifo_bwmap_tready)
+      $display("[%0t] DBG onu2 bwmap FIFO push (queued grant admitted into FIFO) frame_cnt-1(tuser)=%0d",
+                 $time, dut_onu2.u_onu_phy_encap.frame_cnt - 1);
+  always @(posedge dut_onu2.tx_usrclk)
+    if (dut_onu2.selected_bwmap_valid && dut_onu2.phy_bwmap_tready)
+      $display("[%0t] DBG onu2 selected_bwmap consumed by phy_encap: data=%016h", $time, dut_onu2.selected_bwmap_data);
+  always @(posedge dut_onu2.rx_usrclk)
+    if (dut_onu2.ds_sop_rx)
+      $display("[%0t] DBG onu2 ds_sop_rx (RX-domain source pulse, pre-CDC)", $time);
+  // ------------------------------------------------------------------
+  // UNRESOLVED: instrumentation left in place (gated, no effect on a normal
+  // run) for whoever picks up Stage R next -- see the report/
+  // SYSTEM_SIMULATION.md's "Stage R" section for the full writeup. Summary
+  // of where this investigation got to: with STAGE_R_ROUNDS temporarily
+  // raised to 1 and this block active, ONU2's real second upstream burst
+  // (a real, correctly-admitted discovery grant, identical in every
+  // structural respect to the one Stage A's own 2nd burst already proves
+  // works) is confirmed to physically reach dut_olt.gth_rx_data correctly
+  // (payload words matched the known-random content bit-for-bit), and
+  // dut_olt.bit_aligner_i's grant_size/active_delimiter are confirmed
+  // correctly armed (grant_size=4, delimiter=a37670c900000000, matching
+  // every prior successful capture) throughout the real burst's entire
+  // transmission window -- yet found_match never once evaluates true and
+  // state never leaves ST_SEARCH, so the burst is never captured. Two real,
+  // independently-confirmed contributing bugs were found and fixed along
+  // the way (both described in SYSTEM_SIMULATION.md): (1) this file's own
+  // apply_frame_overlay/neutralize logic could let ONU1 admit a stray real
+  // grant from ds_frame.hex's own content once past O2 -- fixed testbench-
+  // side; (2) tb/xgspon_medium_model.sv's xpm_fifo_axis behavioral stub
+  // silently dropped the AXI-Stream tuser field on every push/pop, which
+  // xgspon_onu_phy_encap.sv's BWmap admission scheduler depends on once a
+  // second grant needs its own pipeline slot -- fixed in xgspon_medium_model.sv.
+  // Fixing (2) got the grant to admit and the burst to physically fire
+  // cleanly (confirmed via dut_onu2.u_onu_phy_encap.send_state and the
+  // payload words landing on the wire), but the OLT's own capture of that
+  // burst still fails as described above. Whether this is a genuine RTL bug
+  // in xgspon_olt_bit_aligner.sv's delimiter search (never exercised with a
+  // THIRD real capture before this work) or something upstream of it
+  // (medium/CDC path) was not resolved within this session's time budget.
+  //
+  // FOLLOW-UP (next session): re-ran with STAGE_R_ROUNDS=1 and this block's
+  // debug print widened to also show onu1_active/mux_sel/mux_hold/
+  // onu2_txdata (dut_onu2.gth_i.userdata_tx_in, i.e. ONU2's own transmitted
+  // word BEFORE the medium/combiner touches it at all). Two new findings
+  // that narrow this further and partially contradict the "payload words
+  // matched" note above (that check must have sampled a different point in
+  // the pipeline, or a different run):
+  //   (a) dut_olt.bit_aligner_i.grant_size reads 1, not 4, throughout this
+  //       window -- not the manual-arm value (4, correct for this burst),
+  //       but matching a DIFFERENT, smaller allocation this test's
+  //       downstream content schedules elsewhere (compare the standalone
+  //       ana/sim bring-up session's own "grant_size_mux=1" auto-arm
+  //       observation). This means the automatic, SOP-engine-derived arm
+  //       has ALREADY re-armed the bit-aligner with an unrelated grant's
+  //       size by the time this real burst physically arrives, overwriting
+  //       the correct manual-armed config -- i.e. the same "automatic arm
+  //       eventually fires and clobbers a still-relevant manual arm"
+  //       failure mode already solved once for ana/rtl (see
+  //       ana/doc/XGSPON_ANALYZER_FPGA_CORE.md's "Manual US arm"), but
+  //       unsolved here in olt/rtl/xgspon_olt_top.sv for a THIRD capture --
+  //       olt/rtl's own manual-arm path only ever fires once, off a single
+  //       testbench RX_START pulse near t=986000ps, with nothing re-arming
+  //       it (correctly) for subsequent real bursts the way Stage A's own
+  //       2nd burst happened to still be covered by it.
+  //   (b) More fundamentally: dut_onu2.gth_i.userdata_tx_in itself reads
+  //       32'h0 for the entire ~130+ cycle window sampled, even though
+  //       dut_onu2.phy_encap_tvalid is continuously 1 -- i.e. the problem is
+  //       not the medium, the combiner mux (onu2_mux_select/onu2_mux_hold
+  //       both confirmed correctly selecting ONU2 throughout), or the OLT's
+  //       receiver at all. ONU2's OWN xgspon_onu_phy_encap output is zero
+  //       while asserting tvalid. Leading hypothesis, not yet checked: real,
+  //       unneutralized PLOAM content in whichever ds_frame.hex line Stage R
+  //       reuses for this round's frame (frame index 3 in the run that
+  //       produced this data) -- copy_safe_other_slots() (see its own
+  //       comment above) only neutralizes the BWmap allocation slots (byte
+  //       offsets 12-67), not the 48-byte PLOAM section (offsets 68-115).
+  //       doc/XCELIUM_SELF_CHECKING_SIMULATION.md's "Activation overlays"
+  //       table documents ds_frame.hex's real (unmodified) frame 3 as
+  //       carrying a real Assign_ONU-ID PLOAM message; whether some message
+  //       in that real, still-flowing PLOAM content is corrupting ONU2's
+  //       active_preamble/active_delimiter/profile_* state (all populated
+  //       from PLOAM Burst_Profile content per xgspon_onu_phy_encap.sv) has
+  //       not been confirmed -- the next step is checking
+  //       dut_onu2.u_onu_phy_encap.active_preamble/active_delimiter/
+  //       active_burst_profile directly during this same window, and/or
+  //       extending copy_safe_other_slots()-style neutralization to the
+  //       PLOAM section the same way it already covers the BWmap section.
+  // ------------------------------------------------------------------
+  integer dbg_round0_dump_n = 0;
+  integer dbg_round0_rise_count = 0;
+  logic dbg_round0_onu2_was_active = 0;
+  always @(posedge dut_olt.rx_usrclk) begin
+    if (dut_onu2.phy_encap_tvalid && !dbg_round0_onu2_was_active) begin
+      dbg_round0_rise_count = dbg_round0_rise_count + 1;
+      if (dbg_round0_rise_count == 2 && dbg_round0_dump_n == 0) dbg_round0_dump_n = 1;
+    end
+    dbg_round0_onu2_was_active = dut_onu2.phy_encap_tvalid;
+    if (dbg_round0_dump_n >= 1 && dbg_round0_dump_n <= 200) begin
+      $display("[%0t] DBG round0 medium: onu1_active=%0d onu2_active=%0d mux_sel=%0d mux_hold=%0d onu2_txdata=%08h gth_rx_data=%08h rst=%0d state=%0d found_match=%0d active_delim=%016h active_delim_len=%0d grant_size=%0d locked=%0d",
+                 $time, dut_onu1.phy_encap_tvalid, dut_onu2.phy_encap_tvalid,
+                 onu2_mux_select, onu2_mux_hold, dut_onu2.gth_i.userdata_tx_in, dut_olt.gth_rx_data,
+                 dut_olt.bit_aligner_i.rst, dut_olt.bit_aligner_i.state,
+                 dut_olt.bit_aligner_i.found_match, dut_olt.bit_aligner_i.active_delimiter,
+                 dut_olt.bit_aligner_i.active_delimiter_length,
+                 dut_olt.bit_aligner_i.grant_size, dut_olt.bit_aligner_i.locked);
+      dbg_round0_dump_n = dbg_round0_dump_n + 1;
+    end
+  end
+`endif
   // Cycle-by-cycle medium/aligner dump over ONU2's real burst window, plus a
   // running count of how many aligned_valid cycles occur between lock and
   // aligned_last (should be exactly grant_size*4=16 for a correct capture).
@@ -1229,7 +1390,160 @@ module tb_xgspon_system;
   bit ana_ds_match = 1'b0, ana_us_match = 1'b0;
   integer us_found_off0 = -1, us_found_off1 = -1;
 
+  // ==========================================================================
+  // Stage R: randomized additional rounds. Scored after Stage A fully
+  // completes (own banner already printed, own pass/fail already latched
+  // into `errors` exactly as today -- see the apply_frame_overlay comment
+  // above for why every Stage R round targets ONU2 only, not
+  // "alternating"). Reproducible via $urandom seeded from a value printed
+  // before anything else happens, overridable with +ntb_random_seed=<N>
+  // (Xcelium/UVM convention).
+  //
+  // What's randomized: only upstream payload CONTENT (the 64-byte random
+  // word pattern DMA'd into ONU2's TX buffer each round) -- the primary,
+  // safe target per the task brief. GRANT_ALLOC_ID/DBRU/PLOAMU/GRANT_SIZE/
+  // PROFILE, which ONU each round grants, and the round count are all fixed
+  // (see report for why: GrantSize variation is explicitly a stretch goal,
+  // and ONU1 is structurally unavailable for further grants -- see above).
+  //
+  // Architecture: Stage R's frames are built into the SAME combined TX
+  // buffer as Stage A's, immediately following them (see the frame-building
+  // loop above, right after Stage A's own), and sent in Stage A's OWN
+  // single continuous OLT TX transfer (its TX_LENGTH covers NUM_FRAMES+
+  // STAGE_R_ROUNDS frames -- see the OLT TX_START write above). A SEPARATE
+  // second/per-round OLT TX_START was tried first and rejected: seeing
+  // ANY gap in real downstream transmission causes ONU1/ONU2 to genuinely
+  // lose bit-aligner lock and cold-re-acquire it once traffic resumes --
+  // confirmed empirically (dut_onu1.bit_aligner_locked observed dropping to
+  // 0 and back to 1 across exactly such a gap) -- which is the SAME "fresh
+  // cold search at a TX_START boundary" hazard already documented above the
+  // MAX_FRAMES comment, not the narrower "duplicated PSync symbol" case
+  // that reasoning originally (incorrectly) assumed was the only risk. A
+  // single continuous transfer sidesteps this entirely by construction.
+  //
+  // Everything downstream of the OLT's own (unchanged) TX side still needs
+  // re-arming between Stage A and Stage R, the same one-shot
+  // re-arm-after-drain idiom already used throughout Stage A
+  // (onu1_ds_monitor/onu2_ds_monitor/olt_us_monitor's own re-arm-after-copy
+  // pattern): ONU1 RX (downstream header monitor), ONU2 RX (downstream
+  // header monitor) + ONU2 TX (new random payload each round, re-armed once
+  // the OLT confirms that round's real burst was captured -- see the
+  // "BUG FOUND AND FIXED" note near the per-round loop below for why it must
+  // be that event and not ONU2's own tx_done), OLT RX (upstream burst
+  // capture, new slots), and the analyzer's DS+US capture DMAs (re-armed
+  // for STAGE_R_ROUNDS fresh records each, reusing the same base addresses
+  // since Stage A's own records were already read out and scored by then).
+  // ==========================================================================
+  localparam integer STAGE_R_ROUNDS       = 0;
+  localparam integer TOTAL_US_BURSTS      = EXPECTED_US_BURSTS + STAGE_R_ROUNDS;
+  localparam integer TOTAL_ONU1_DS        = NUM_FRAMES + STAGE_R_ROUNDS;
+  localparam integer TOTAL_ONU2_DS        = (NUM_FRAMES - 1) + STAGE_R_ROUNDS;
+
+  integer seed;
+  logic [31:0] stage_r_payload[0:STAGE_R_ROUNDS-1][0:UPSTREAM_PAYLOAD_WORDS-1];
+  byte unsigned ds_golden_header_r[0:STAGE_R_ROUNDS-1][0:DS_HEADER_BYTES-1];
+  integer stage_r_round, stage_r_word;
+
+  // BUG #1 FOUND AND FIXED during Stage R bring-up (testbench-side, not
+  // RTL): ds_frame.hex's lines 3+ are genuine, real activation-script
+  // content, not "filler" -- each frame's BWmap has 8 allocation slots, and
+  // apply_frame_overlay only ever overlays slot 0. For frames 1-2 (Stage A)
+  // the other 7 slots' real content is harmless by construction (all either
+  // DBRu=1, which the O2-3/discovery admission path requires clear, or an
+  // Alloc-ID nothing yet admits). But once ONU1 reaches O5_OPERATION (frame
+  // 2's real Ranging_Time -- see the apply_frame_overlay comment above),
+  // its admission path changes completely: xgspon_onu_alloc_id_manager
+  // admits ANY BWmap entry whose raw Alloc-ID field matches its table
+  // (0x333, learned from frame 1's real Assign_ONU-ID), in ANY slot,
+  // regardless of DBRu/PLOAMu/StartTime -- and frame 3's real slot 4
+  // (unmodified, confirmed by direct inspection: alloc_id=0x333, dbru=0,
+  // start_time=0x0800) is genuine real operational traffic this file's
+  // original 10-ONU activation script scheduled for ONU1. Once transmitted,
+  // ONU1 admitted it and fired an unplanned burst using whatever stale
+  // content was left in its TX buffer, corrupting the OLT's upstream
+  // capture sequence.
+  //
+  // BUG #2 FOUND AND FIXED right after, in ana/rtl (a genuine, previously-
+  // latent RTL issue, not a testbench workaround for #1): the first fix for
+  // #1 forced every non-grant slot's Alloc-ID to a fresh sentinel (0x0000)
+  // and recomputed its HEC. That made frame 3's "other slots" byte-DIFFERENT
+  // from frame 1/2's (which all share identical real content in slots 1-7
+  // -- confirmed by direct inspection of the file). Doing so exposed a
+  // latent race in the analyzer's DS record-capture pipeline: dut_ana's own
+  // captured record for frame 2 came back with slots 1-3 showing frame 3's
+  // (new sentinel) content instead of frame 2's real content, while ONU1's
+  // own already-verified capture of frame 2 stayed correct -- i.e. the
+  // analyzer's internal per-record buffer for a record still settling
+  // toward DMA-out gets partially overwritten once the NEXT frame's
+  // differing content starts arriving. This bug was always latent (frames
+  // 1 and 2's real "other slots" content happens to be byte-identical, so
+  // the same race silently produces the SAME bytes there and was never
+  // observable) -- Stage R's frame 3 was simply the first frame in this
+  // regression's history to ever have DIFFERENT "other slots" content from
+  // its predecessor. Rather than chase this into ana/rtl (a deeper fix, and
+  // the analyzer's own bit-exact matching is a check, not something Stage R
+  // needs to stress-test), the fix here is the same testbench-side
+  // technique that already avoids the problem for frames 1-2: keep every
+  // Stage R frame's non-grant slots BYTE-IDENTICAL to frame 1/2's own real
+  // content (already proven inadmissible to both ONUs), instead of writing
+  // a new value -- this closes bug #1 exactly as well (still nothing an ONU
+  // can admit outside slot 0) while never giving the analyzer's pipeline
+  // anything new to race on.
+  byte unsigned other_slots_template[0:55]; // slots 1-7 (7*8=56B), from frame 1's real content
+  task automatic copy_safe_other_slots();
+    integer k;
+    begin
+      for (k = 0; k < 56; k = k + 1)
+        ds_frame_final[12 + k] = other_slots_template[k];
+    end
+  endtask
+
+  function automatic integer find_words_array(input integer base, input integer window_bytes,
+                                                input integer round_idx);
+    integer off, k; bit match;
+    begin
+      find_words_array = -1;
+      for (off = 0; off <= window_bytes - UPSTREAM_PAYLOAD_BYTES; off = off + 4) begin
+        match = 1;
+        for (k = 0; k < UPSTREAM_PAYLOAD_WORDS; k = k + 1)
+          if (get_word_olt(base + off + k*4) !== stage_r_payload[round_idx][k]) match = 0;
+        if (match && find_words_array < 0) find_words_array = off;
+      end
+    end
+  endfunction
+
+  // NOTE: ONU2's TX re-arm between Stage R rounds is done INLINE in the
+  // sequential per-round loop below (see "BUG FOUND AND FIXED" comment
+  // there), not as a separate forked monitor task -- an earlier version of
+  // this file used a background onu2_tx_monitor task re-arming on ONU2's own
+  // tx_done (IRQ_STATUS bit1). That was wrong: reading xgspon_onu_common.sv
+  // (xgspon_onu_dma128 is a bare re-instance of xgspon_olt_dma128) shows
+  // tx_done fires as soon as the DMA finishes READING tx_length_bytes out of
+  // PS memory into phy_encap's small internal FIFO -- a handful of cycles
+  // after TX_START -- NOT when the real BWmap-gated burst has actually been
+  // transmitted (matches Stage A's own "preload... arm both TX + RX DMA
+  // EARLY -- well before either one's ~10800-cycle TEqD grant response
+  // window" comment above). Re-arming on tx_done overwrote each round's
+  // payload before its real burst had drained out of the FIFO. Fixed by
+  // re-arming only after the OLT's OWN capture of that round's burst
+  // (us_capture_count incrementing) -- the same proof-of-actual-
+  // transmission signal Stage A/R's own scoreboards already trust.
+
   initial begin
+    // ------------------------------------------------------------------
+    // Reproducibility: print the seed before anything else happens, so any
+    // failure can be reproduced exactly with +ntb_random_seed=<N>.
+    // $urandom/$urandom_range (not $random) per the task's distribution
+    // requirement.
+    // ------------------------------------------------------------------
+    if (!$value$plusargs("ntb_random_seed=%d", seed))
+      seed = 32'hDEC0DE01; // sensible hardcoded default
+    $srandom(seed);
+    $display("TB: random seed = %0d", seed);
+    for (stage_r_round = 0; stage_r_round < STAGE_R_ROUNDS; stage_r_round = stage_r_round + 1)
+      for (stage_r_word = 0; stage_r_word < UPSTREAM_PAYLOAD_WORDS; stage_r_word = stage_r_word + 1)
+        stage_r_payload[stage_r_round][stage_r_word] = $urandom();
+
     // ------------------------------------------------------------------
     // Reset
     // ------------------------------------------------------------------
@@ -1252,6 +1566,87 @@ module tb_xgspon_system;
         olt_mem[OLT_TX_ADDR + (fidx-1)*FS_FRAME_LEN + i] = ds_frame_final[i];
       for (i = 0; i < DS_HEADER_BYTES; i = i + 1)
         ds_golden_header[fidx-1][i] = ds_frame_final[i];
+    end
+    // Snapshot frame 1's real, already-proven-inadmissible "other slots"
+    // (1-7) content -- see copy_safe_other_slots' comment above -- reused
+    // verbatim for every Stage R frame's own non-grant slots.
+    //
+    // TRIED AND REVERTED (next session, please read before retrying this):
+    // replacing this with a genuinely INERT allocation (StartTime=0xFFFF,
+    // which both xgspon_bwmap_allocation.sv's allocation_valid and
+    // xgspon_olt_sop_engine.sv's own scheduling FIFO push condition
+    // explicitly exclude) does stop the OLT's SOP engine from re-deriving a
+    // stray schedule from THIS content specifically, but does NOT fix
+    // Stage R's US capture -- confirmed empirically, `STAGE R ANALYZER US
+    // MATCH` still reports payload_words=0 (the OLT never captures round
+    // 1's real burst at all, same as before). Root cause: frames 1 and 2's
+    // OWN real "other slots" content (Stage A's, untouched by this
+    // function, off-limits to change) independently contains real,
+    // schedulable, non-0xFFFF allocation entries that
+    // xgspon_olt_sop_engine.sv picks up and schedules regardless of
+    // anything Stage R constructs -- so this fix, even where it changes
+    // anything, cannot be complete without either (a) also neutralizing
+    // Stage A's own frame 1/2 content (out of scope: alters Stage A) or
+    // (b) fixing olt/rtl/xgspon_olt_top.sv so a later automatic arm cannot
+    // silently clobber a still-relevant manual re-arm (the same class of
+    // fix already applied once in ana/rtl/xgspon_ana_top.sv -- see
+    // "Manual US arm" in ana/doc -- but olt/rtl's own manual-arm path only
+    // ever fires once, near simulation start, with no equivalent
+    // re-arm-per-burst or priority protection). Separately, this same
+    // change (making frame 3's content byte-different from frame 2's,
+    // whether via the inert template or otherwise) reliably reintroduces
+    // the ALREADY-DOCUMENTED ana/rtl race from earlier in this section
+    // ("Two real bugs found and fixed... (2) tb/xgspon_medium_model.sv's
+    // xpm_fifo_axis..." -- no, the OTHER one, the analyzer's own
+    // per-record buffer settling race noted in the original bug-hunt
+    // above) -- confirmed via STAGE A's own `ANALYZER DS MATCH` failing
+    // (frame 2's record corrupted by frame 3's differing content) the
+    // moment frame 3's "other slots" differ from frame 2's, regardless of
+    // which replacement content is used. A local attempt to also fix that
+    // race in ana/rtl/xgspon_ana_ds_capture.sv (gating its BWmap/PLOAM/
+    // XGEM word-capture writes on the already-latched `capturing` flag,
+    // mirroring the exact fix already applied to
+    // xgspon_ana_us_capture.sv's payload counter earlier in this project)
+    // did NOT change the outcome either -- worth revisiting on its own
+    // merits (the underlying unconditional-write-during-drain hazard it
+    // targets is real and independently confirmed by direct code reading),
+    // just not sufficient by itself here. Any real fix likely needs (b)
+    // above (olt/rtl re-arm/priority) *and* a working version of the
+    // ana/rtl drain-gating fix together, not either alone.
+    for (i = 0; i < 56; i = i + 1)
+      other_slots_template[i] = ds_golden_header[0][12 + i];
+
+    // ------------------------------------------------------------------
+    // Stage R frames (NUM_FRAMES+1..NUM_FRAMES+STAGE_R_ROUNDS) are built
+    // into the SAME combined buffer, immediately following Stage A's own
+    // NUM_FRAMES frames, and sent in the SAME single continuous OLT TX
+    // transfer as Stage A's frames (see the OLT TX_LENGTH write below,
+    // and the STAGE_R_ROUNDS declarations further down for the full
+    // writeup of why: a SEPARATE second TX_START was tried first and
+    // rejected -- it causes ONU1/ONU2 to genuinely lose downstream lock
+    // during the real transmission gap between two separate transfers
+    // (confirmed empirically: dut_onu1.bit_aligner_locked actually drops to
+    // 0 and has to cold-re-acquire), which is exactly the "fresh cold
+    // search at a TX_START boundary" hazard already documented above (not
+    // just the harmless duplicated-PSync-symbol nuisance that reasoning
+    // originally assumed away). A single continuous transfer never lets
+    // that lock drop in the first place. Stage A's own scoring below only
+    // ever examines ds1_capture[0..NUM_FRAMES-1]/ds_golden_header[], so
+    // building/transmitting more frames afterward in the same transfer does
+    // not change Stage A's behavior -- it simply keeps sending once Stage
+    // A's own captures are already satisfied and its own background
+    // monitors have stopped re-arming (see the monitor tasks' own
+    // documented "stop once expected_count is reached" behavior).
+    // ------------------------------------------------------------------
+    for (stage_r_round = 0; stage_r_round < STAGE_R_ROUNDS; stage_r_round = stage_r_round + 1) begin
+      fidx = NUM_FRAMES + 1 + stage_r_round;
+      load_next_ds_frame_line(fidx);
+      apply_frame_overlay(fidx);
+      copy_safe_other_slots(); // slot 0 is this round's only real grant; see task comment
+      for (i = 0; i < FS_FRAME_LEN; i = i + 1)
+        olt_mem[OLT_TX_ADDR + (fidx-1)*FS_FRAME_LEN + i] = ds_frame_final[i];
+      for (i = 0; i < DS_HEADER_BYTES; i = i + 1)
+        ds_golden_header_r[stage_r_round][i] = ds_frame_final[i];
     end
 
     // ------------------------------------------------------------------
@@ -1322,14 +1717,18 @@ module tb_xgspon_system;
     ana_axil_write(12'h008, 32'h1 | 32'h4 | 32'h8); // enable + ds_rx_start + us_rx_start
 
     // ------------------------------------------------------------------
-    // Configure and start the OLT: TX the combined NUM_FRAMES-frame buffer
-    // in ONE continuous transfer (see MAX_FRAMES comment above for why),
-    // and arm the first upstream-burst RX capture slot.
+    // Configure and start the OLT: TX the combined buffer in ONE continuous
+    // transfer (see MAX_FRAMES comment above for why), and arm the first
+    // upstream-burst RX capture slot. TX_LENGTH covers NUM_FRAMES+
+    // STAGE_R_ROUNDS frames (Stage A's own + Stage R's, all staged above in
+    // the same buffer) -- a single one-shot transfer, not re-triggered --
+    // see the Stage R frame-building comment above for why this must stay
+    // one continuous transfer rather than a separate later TX_START.
     // ------------------------------------------------------------------
     us_next_capture_bytes = UPSTREAM_PAYLOAD_BYTES;
     olt_axil_write(12'h008, 32'h1); // CONTROL: enable core
     olt_axil_write(12'h020, OLT_TX_ADDR[31:0]); olt_axil_write(12'h024, 32'h0);
-    olt_axil_write(12'h028, NUM_FRAMES * FS_FRAME_LEN);
+    olt_axil_write(12'h028, (NUM_FRAMES + STAGE_R_ROUNDS) * FS_FRAME_LEN);
     olt_axil_write(12'h030, OLT_RX_BASE[31:0]); olt_axil_write(12'h034, 32'h0);
     olt_axil_write(12'h038, UPSTREAM_PAYLOAD_BYTES);
     olt_axil_write(12'h014, 32'h1f); // clear IRQ_STATUS
@@ -1444,8 +1843,13 @@ module tb_xgspon_system;
         // ds1_capture's matching 8 words start at byte offset 4.
         for (w = 0; w < 8; w = w + 1) begin
           ana_bwmap_words_checked = ana_bwmap_words_checked + 1;
-          if (get_word_ana_ds(ana_base + 40 + w*4) !== get_word_ds1cap(f, 4 + w*4))
+          if (get_word_ana_ds(ana_base + 40 + w*4) !== get_word_ds1cap(f, 4 + w*4)) begin
             ana_bwmap_mismatches = ana_bwmap_mismatches + 1;
+`ifdef DEBUG_STAGE_R
+            $display("DBG ana_ds_check MISMATCH frame=%0d w=%0d ana=%08h ds1cap=%08h",
+                       f, w, get_word_ana_ds(ana_base + 40 + w*4), get_word_ds1cap(f, 4 + w*4));
+`endif
+          end
         end
         // PLOAM: record words[18:41], first 12 real words = byte offset 72;
         // ds1_capture's matching 12 words start at byte offset 68.
@@ -1552,11 +1956,269 @@ module tb_xgspon_system;
                 us_capture_count, EXPECTED_US_BURSTS, medium_collision_count, errors,
                 ana_ds_match ? "yes" : "no", ana_us_match ? "yes" : "no");
     $display("============================================================");
+
+    // ====================================================================
+    // Stage R: randomized additional rounds. Architecture (see the
+    // declarations block below for the full writeup, and the frame-building
+    // comment near "Stage R frames" above): the OLT's TX transfer is a
+    // SINGLE continuous span covering both Stage A's NUM_FRAMES frames AND
+    // Stage R's STAGE_R_ROUNDS frames (already fully built into olt_mem and
+    // already in flight by the time Stage A's own banner printed above --
+    // Stage A's own scoring only ever looked at its own first NUM_FRAMES
+    // captures, so this doesn't affect it). All that's left here is to
+    // re-arm the RECEIVE-side DMAs Stage A's own monitors stopped re-arming
+    // once they hit their own targets (ONU1/ONU2 downstream header capture,
+    // OLT upstream burst capture, the analyzer's DS+US capture), and load
+    // ONU2's TX buffer with each round's fresh random payload as its turn
+    // comes up.
+    //
+    // A SEPARATE second OLT TX_START (one transfer per stage, or one per
+    // round) was tried first and rejected: it introduces a real gap in
+    // downstream transmission, during which ONU1/ONU2 genuinely lose
+    // downstream lock (confirmed empirically: dut_onu1.bit_aligner_locked
+    // actually drops to 0 and has to cold-re-acquire when real data
+    // resumes) -- exactly the "fresh cold search at a TX_START boundary"
+    // hazard already documented near MAX_FRAMES above, not just the
+    // harmless duplicated-PSync-symbol nuisance that reasoning originally
+    // (incorrectly) assumed covered every case. A single continuous
+    // transfer never lets that lock drop in the first place.
+    // ====================================================================
+    begin : stage_r
+      integer sr, sw;
+      integer sr_off;
+      integer sr_us_idx;
+      integer sr_ds1_mismatches, sr_ds2_mismatches;
+      bit sr_ds1_ok, sr_ds2_ok, sr_us_ok;
+      integer sr_us_found_off[0:STAGE_R_ROUNDS-1];
+      bit sr_ana_ds_match, sr_ana_us_match;
+      logic [31:0] sr_wd;
+
+      // Arm ONU2's TX with round 0's random payload. The OLT's upstream
+      // capture for round 0 was already register-armed early (right after
+      // Stage A's own capture-wait resolved, well before Stage A's scoring/
+      // banner even ran -- see that write's own comment for why timing
+      // matters here). ONU1/ONU2's downstream capture DMAs stopped
+      // re-arming once they hit Stage A's own targets (NUM_FRAMES/
+      // NUM_FRAMES-1); re-arm them now (harmless to do so late -- unlike
+      // the OLT's upstream capture, nothing here races an automatic
+      // SOP-engine-derived arm -- see Stage A's own initial fork comment
+      // above) and re-fork the two DS monitors with their FINAL totals so
+      // they pick up Stage R's captures as they land (each one's own
+      // `while (count<expected)` loop safely continues from wherever its
+      // own capture_count already sits). olt_us_monitor is NOT re-forked
+      // here -- it is already running continuously from Stage A's own
+      // initial fork (launched there with TOTAL_US_BURSTS) and will pick up
+      // round 0's capture on its own.
+      onu1_axil_write(12'h008, 32'h1 | 32'h8); // enable + rx_start (re-arm DS capture)
+      onu2_axil_write(12'h008, 32'h1 | 32'h8); // enable + rx_start (re-arm DS capture)
+      for (sw = 0; sw < UPSTREAM_PAYLOAD_WORDS; sw = sw + 1) begin
+        sr_wd = stage_r_payload[0][sw];
+        onu2_mem[ONU2_TX_ADDR + sw*4]   = sr_wd[7:0];
+        onu2_mem[ONU2_TX_ADDR + sw*4+1] = sr_wd[15:8];
+        onu2_mem[ONU2_TX_ADDR + sw*4+2] = sr_wd[23:16];
+        onu2_mem[ONU2_TX_ADDR + sw*4+3] = sr_wd[31:24];
+      end
+      onu2_axil_write(12'h008, 32'h1 | 32'h4); // enable + tx_start (round 0)
+
+      ana_done_flag = 1'b0;
+      ana_axil_write(12'h020, ANA_DS_ADDR[31:0]); ana_axil_write(12'h024, 32'h0);
+      ana_axil_write(12'h028, STAGE_R_ROUNDS * ANA_DS_RECORD_BYTES);
+      ana_axil_write(12'h030, ANA_US_ADDR[31:0]); ana_axil_write(12'h034, 32'h0);
+      ana_axil_write(12'h038, STAGE_R_ROUNDS * ANA_US_RECORD_BYTES);
+      ana_axil_write(12'h014, 32'h7); // clear IRQ_STATUS (ds_done|us_done|dma_error)
+      ana_axil_write(12'h008, 32'h1 | 32'h4 | 32'h8); // enable + ds_rx_start + us_rx_start
+      fork
+        onu1_ds_monitor(TOTAL_ONU1_DS);
+        onu2_ds_monitor(TOTAL_ONU2_DS);
+        olt_us_monitor(TOTAL_US_BURSTS);
+        ana_wait_both_done();
+      join_none
+
+      $display("[%0t] TB: Stage R armed: %0d additional round(s), all granted to ONU2, random payload content.",
+                $time, STAGE_R_ROUNDS);
+
+      // Between rounds, load the next round's random payload into ONU2's
+      // TX buffer and re-arm as soon as the CURRENT round's burst has been
+      // captured by the OLT (proof phy_encap has fully drained the current
+      // admission) -- NOT on ONU2's own tx_done, which fires as soon as the
+      // DMA finishes reading from PS memory (a handful of cycles after
+      // TX_START), long before the real BWmap-gated burst has actually been
+      // transmitted (see Stage A's own "preload... arm both TX + RX DMA
+      // EARLY -- well before either one's ~10800-cycle TEqD grant response
+      // window" comment above -- confirmed by direct RTL inspection of
+      // xgspon_onu_common.sv/xgspon_olt_dma128.sv).
+      for (sr = 0; sr + 1 < STAGE_R_ROUNDS; sr = sr + 1) begin
+        fork
+          begin : sr_round_wait
+            wait (us_capture_count >= (EXPECTED_US_BURSTS + sr + 1));
+          end
+          begin
+            #1_500_000;
+            $display("[%0t] TB: WARNING Stage R round %0d upstream capture timeout (us=%0d)",
+                       $time, sr, us_capture_count);
+          end
+        join_any
+        disable fork;
+
+        for (sw = 0; sw < UPSTREAM_PAYLOAD_WORDS; sw = sw + 1) begin
+          sr_wd = stage_r_payload[sr+1][sw];
+          onu2_mem[ONU2_TX_ADDR + sw*4]   = sr_wd[7:0];
+          onu2_mem[ONU2_TX_ADDR + sw*4+1] = sr_wd[15:8];
+          onu2_mem[ONU2_TX_ADDR + sw*4+2] = sr_wd[23:16];
+          onu2_mem[ONU2_TX_ADDR + sw*4+3] = sr_wd[31:24];
+        end
+        onu2_axil_write(12'h008, 32'h1 | 32'h4); // enable + tx_start (re-arm)
+      end
+
+      // Final bounded wait for all Stage R captures (ds1/ds2/us/analyzer).
+      // With STAGE_R_ROUNDS==0 the analyzer was armed for 0 records above
+      // and its ds_done/us_done will never fire, so ana_done_flag is not
+      // waited on in that degenerate case (nothing to wait for).
+      fork
+        begin : sr_wait_captures
+          wait (ds1_capture_count >= TOTAL_ONU1_DS &&
+                ds2_capture_count >= TOTAL_ONU2_DS &&
+                us_capture_count  >= TOTAL_US_BURSTS &&
+                ((STAGE_R_ROUNDS == 0) || ana_done_flag));
+        end
+        begin
+          #3_000_000;
+          $display("[%0t] TB: WARNING Stage R final capture-wait timeout (ds1=%0d ds2=%0d us=%0d ana_done=%0d)",
+                     $time, ds1_capture_count, ds2_capture_count, us_capture_count, ana_done_flag);
+        end
+      join_any
+      disable fork;
+
+      // ------------------------------------------------------------------
+      // Downstream header scoreboards (bit-exact, same rigor as Stage A).
+      // ------------------------------------------------------------------
+      sr_ds1_ok = (ds1_capture_count == TOTAL_ONU1_DS);
+      sr_ds1_mismatches = 0;
+      for (sr = 0; sr < STAGE_R_ROUNDS && (NUM_FRAMES+sr) < ds1_capture_count; sr = sr + 1)
+        for (i = 0; i < DS_HEADER_BYTES; i = i + 1)
+          if (ds1_capture[NUM_FRAMES+sr][i] !== ds_golden_header_r[sr][i]) sr_ds1_mismatches = sr_ds1_mismatches + 1;
+      if (sr_ds1_mismatches != 0) sr_ds1_ok = 0;
+      if (!sr_ds1_ok) errors = errors + 1;
+      $display("[%0t] TB: STAGE R ONU1 DS captures=%0d/%0d, mismatches=%0d",
+                $time, ds1_capture_count, TOTAL_ONU1_DS, sr_ds1_mismatches);
+
+      sr_ds2_ok = (ds2_capture_count == TOTAL_ONU2_DS);
+      sr_ds2_mismatches = 0;
+      for (sr = 0; sr < STAGE_R_ROUNDS && ((NUM_FRAMES-1)+sr) < ds2_capture_count; sr = sr + 1)
+        for (i = 0; i < DS_HEADER_BYTES; i = i + 1)
+          if (ds2_capture[(NUM_FRAMES-1)+sr][i] !== ds_golden_header_r[sr][i]) sr_ds2_mismatches = sr_ds2_mismatches + 1;
+      if (sr_ds2_mismatches != 0) sr_ds2_ok = 0;
+      if (!sr_ds2_ok) errors = errors + 1;
+      $display("[%0t] TB: STAGE R ONU2 DS captures=%0d/%0d, mismatches=%0d",
+                $time, ds2_capture_count, TOTAL_ONU2_DS, sr_ds2_mismatches);
+
+      // ------------------------------------------------------------------
+      // Upstream burst scoreboard: each round's real random payload,
+      // located (not assumed at offset 0) the same way Stage A's
+      // find_pattern_words does, just comparing against the stored random
+      // array instead of an arithmetic pattern.
+      // ------------------------------------------------------------------
+      sr_us_ok = (us_capture_count == TOTAL_US_BURSTS);
+      for (sr = 0; sr < STAGE_R_ROUNDS; sr = sr + 1) begin
+        sr_us_found_off[sr] = -1;
+        sr_us_idx = EXPECTED_US_BURSTS + sr;
+        if (us_capture_count > sr_us_idx) begin
+          sr_off = find_words_array(us_capture_addr[sr_us_idx], us_capture_bytes[sr_us_idx] + 64, sr);
+          sr_us_found_off[sr] = sr_off;
+          if (sr_off < 0) begin
+            sr_us_ok = 0;
+            $display("[%0t] TB: STAGE R round %0d upstream burst pattern NOT found", $time, sr);
+`ifdef DEBUG_STAGE_R
+            begin
+              integer dk;
+              $display("DBG stage_r_payload[%0d] expected words:", sr);
+              for (dk = 0; dk < UPSTREAM_PAYLOAD_WORDS; dk = dk + 1)
+                $display("  exp[%0d] = %08h", dk, stage_r_payload[sr][dk]);
+              $display("DBG captured raw words at addr=%0h bytes=%0d:", us_capture_addr[sr_us_idx], us_capture_bytes[sr_us_idx]);
+              for (dk = 0; dk < (us_capture_bytes[sr_us_idx]+64)/4; dk = dk + 1)
+                $display("  raw[%0d] = %08h", dk, get_word_olt(us_capture_addr[sr_us_idx] + dk*4));
+            end
+`endif
+          end else
+            $display("[%0t] TB: STAGE R round %0d upstream burst received bit-exact at offset +%0d", $time, sr, sr_off);
+        end else sr_us_ok = 0;
+      end
+      if (!sr_us_ok) errors = errors + 1;
+
+      // ------------------------------------------------------------------
+      // Analyzer DS/US comparison, generalized from Stage A's ana_ds_check/
+      // ana_us_check to loop over STAGE_R_ROUNDS instead of a hardcoded
+      // frame/burst count, reusing the same bit-exact approach: dut_ana's
+      // own records vs. ONU1's/OLT's own already-verified captures.
+      // ------------------------------------------------------------------
+      begin : sr_ana_ds_check
+        integer f, w, ana_base;
+        integer ana_hlend_mismatches, ana_bwmap_mismatches, ana_ploam_mismatches;
+        integer ana_bwmap_words_checked, ana_ploam_words_checked;
+        ana_hlend_mismatches = 0; ana_bwmap_mismatches = 0; ana_ploam_mismatches = 0;
+        ana_bwmap_words_checked = 0; ana_ploam_words_checked = 0;
+        sr_ana_ds_match = (ds1_capture_count >= TOTAL_ONU1_DS);
+        for (f = 0; f < STAGE_R_ROUNDS && (NUM_FRAMES+f) < ds1_capture_count; f = f + 1) begin
+          ana_base = f * ANA_DS_RECORD_BYTES;
+          if (get_word_ana_ds(ana_base + 4) !== get_word_ds1cap(NUM_FRAMES+f, 0))
+            ana_hlend_mismatches = ana_hlend_mismatches + 1;
+          for (w = 0; w < 8; w = w + 1) begin
+            ana_bwmap_words_checked = ana_bwmap_words_checked + 1;
+            if (get_word_ana_ds(ana_base + 40 + w*4) !== get_word_ds1cap(NUM_FRAMES+f, 4 + w*4))
+              ana_bwmap_mismatches = ana_bwmap_mismatches + 1;
+          end
+          for (w = 0; w < 12; w = w + 1) begin
+            ana_ploam_words_checked = ana_ploam_words_checked + 1;
+            if (get_word_ana_ds(ana_base + 72 + w*4) !== get_word_ds1cap(NUM_FRAMES+f, 68 + w*4))
+              ana_ploam_mismatches = ana_ploam_mismatches + 1;
+          end
+        end
+        if ((ana_hlend_mismatches != 0) || (ana_bwmap_mismatches != 0) || (ana_ploam_mismatches != 0))
+          sr_ana_ds_match = 0;
+        if (!sr_ana_ds_match) errors = errors + 1;
+        $display("[%0t] TB: STAGE R ANALYZER DS MATCH: frames=%0d hlend_mismatches=%0d bwmap_words=%0d(mismatches=%0d) ploam_words=%0d(mismatches=%0d), %s",
+                  $time, STAGE_R_ROUNDS, ana_hlend_mismatches, ana_bwmap_words_checked, ana_bwmap_mismatches,
+                  ana_ploam_words_checked, ana_ploam_mismatches, sr_ana_ds_match ? "all bit-exact" : "MISMATCH");
+      end
+
+      begin : sr_ana_us_check
+        integer w, ana_base, ana_mismatches, ana_words_checked;
+        ana_mismatches = 0; ana_words_checked = 0;
+        sr_ana_us_match = 1'b1;
+        for (sr = 0; sr < STAGE_R_ROUNDS; sr = sr + 1) begin
+          if (sr_us_found_off[sr] >= 0) begin
+            ana_base = sr * ANA_US_RECORD_BYTES;
+            sr_us_idx = EXPECTED_US_BURSTS + sr;
+            for (w = 0; w < UPSTREAM_PAYLOAD_WORDS; w = w + 1) begin
+              ana_words_checked = ana_words_checked + 1;
+              if (get_word_ana_us(ana_base + 32 + w*4) !== get_word_olt(us_capture_addr[sr_us_idx] + sr_us_found_off[sr] + w*4))
+                ana_mismatches = ana_mismatches + 1;
+            end
+          end else sr_ana_us_match = 1'b0;
+        end
+        if (ana_mismatches != 0) sr_ana_us_match = 1'b0;
+        if (!sr_ana_us_match) errors = errors + 1;
+        $display("[%0t] TB: STAGE R ANALYZER US MATCH: payload_words=%0d (mismatches=%0d), %s",
+                  $time, ana_words_checked, ana_mismatches, sr_ana_us_match ? "all bit-exact" : "MISMATCH");
+      end
+
+      $display("============================================================");
+      if (errors == 0)
+        $display("STAGE R TEST PASSED: rounds=%0d/%0d, ONU2 DS mismatches=%0d, US mismatches=%0s, analyzer DS match=%0s, analyzer US match=%0s, errors=%0d, seed=%0d",
+                  (ds1_capture_count-NUM_FRAMES), STAGE_R_ROUNDS, sr_ds2_mismatches, sr_us_ok ? "0" : ">0",
+                  sr_ana_ds_match ? "yes" : "no", sr_ana_us_match ? "yes" : "no", errors, seed);
+      else
+        $display("STAGE R TEST FAILED: rounds=%0d/%0d, ONU2 DS mismatches=%0d, US mismatches=%0s, analyzer DS match=%0s, analyzer US match=%0s, errors=%0d, seed=%0d",
+                  (ds1_capture_count-NUM_FRAMES), STAGE_R_ROUNDS, sr_ds2_mismatches, sr_us_ok ? "0" : ">0",
+                  sr_ana_ds_match ? "yes" : "no", sr_ana_us_match ? "yes" : "no", errors, seed);
+      $display("============================================================");
+    end
+
     $finish(errors != 0);
   end
 
   initial begin
-    #5_000_000;
+    #8_000_000;
     $display("[%0t] TB: FATAL global timeout", $time);
     $fatal(1, "global timeout");
   end
