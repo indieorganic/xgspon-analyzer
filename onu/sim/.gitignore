@@ -1,0 +1,8 @@
+xcelium.d/
+xrun.history
+xrun.log
+xmsim.key
+novas_dump.log
+verdiLog/
+*.shm/
+core*

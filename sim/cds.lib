@@ -1,0 +1,5 @@
+INCLUDE /data/harry/work/xcelium_2023/cds.lib
+DEFINE simprims_ver xcelium_lib/simprims_ver
+DEFINE gtwizard_ultrascale_v1_7_22 xcelium_lib/gtwizard_ultrascale_v1_7_22
+DEFINE xil_defaultlib xcelium_lib/xil_defaultlib
+DEFINE in_system_ibert_v1_0_26 xcelium_lib/in_system_ibert_v1_0_26
