@@ -37,18 +37,98 @@ source /home/harry/xc2307.env
 A passing run ends with:
 
 ```text
-STAGE A TEST PASSED: ONU1 DS=2/2, ONU2 DS=1/1, US bursts=2/2, collisions=0, errors=0
+STAGE A TEST PASSED: ONU1 DS=2/2, ONU2 DS=1/1, US bursts=2/2, collisions=0, errors=0, analyzer DS match=yes, analyzer US match=yes
 ```
 
-The two standalone regressions this work is built on top of must also still
+The standalone regressions this work is built on top of must also still
 pass unmodified:
 
 ```bash
 cd /data/analyzer/olt/sim && ./run_xcelium.sh   # TEST PASSED: ... PSBd, scrambling, delimiter alignment, and IRQ
 cd /data/analyzer/onu/sim && ./run_xcelium.sh   # TEST PASSED: ... downstream DMA/deframing, upstream DMA/burst overhead, ...
+cd /data/analyzer/ana/sim && ./run_xcelium.sh   # TEST PASSED: ... DS/US write-DMA, downstream ... decode, upstream ... capture, ...
 ```
 
-All three complete in a few seconds of wall time.
+All four complete in a few seconds of wall time.
+
+## The protocol analyzer (`dut_ana`)
+
+`./ana` is a separate, passive, RX-only protocol analyzer core (see
+`ana/doc/XGSPON_ANALYZER_FPGA_CORE.md`) — it taps both the downstream and
+upstream signals with two independent GTH channels, decodes the real
+protocol on both using blocks reused unmodified from `olt/rtl`/`onu/rtl`,
+and DMAs fixed-size capture records out to PS memory. It never transmits
+and never participates in admission — it reports everything it sees.
+
+This regression adds a fourth DUT, `dut_ana`, tapped into the same medium
+as the other three: its downstream GTH input gets the identical broadcast
+source ONU1/ONU2 already receive from `dut_olt`, and its upstream GTH input
+gets the literal same `onu2_mux_select`-arbitrated signal `dut_olt`'s own
+receiver sees — it is not an independently-arbitrated copy, it watches the
+same medium. Both taps use the same hierarchical-force idiom described
+above. The analyzer's AXI4-Lite config and its two write-only AXI4 DMA
+masters (`m_axi_ds_*`/`m_axi_us_*`) are driven and backed by BFMs the same
+way the other three DUTs are.
+
+**The actual check**: after the round trip, the analyzer's DMA'd-out DS
+capture record is compared word-for-word against ONU1's own already-verified
+downstream header capture, and its US capture record is compared
+word-for-word against the OLT's own already-verified upstream burst
+capture — not against a separately-computed golden reference, but directly
+against what the real DUTs already proved they received correctly. Both
+comparisons are bit-exact:
+
+```text
+ANALYZER DS MATCH: frames=2 hlend_mismatches=0 bwmap_words=16(mismatches=0) ploam_words=24(mismatches=0), all bit-exact
+ANALYZER US MATCH: payload_words=32 (burst0 mismatches=0, burst1 mismatches=0), all bit-exact
+```
+
+### Bugs found integrating the analyzer into a real system
+
+The analyzer's own standalone regression (`ana/sim`) already passed before
+this integration, but exercising it against *real*, DMA-scheduled,
+multi-burst system traffic (rather than a single hand-injected burst
+timed to arrive exactly when expected) surfaced four further real bugs —
+none of them testbench issues, all now fixed in `ana/rtl` and re-verified
+against both regressions:
+
+1. **No manual arm for the US bit-aligner.** `olt/rtl/xgspon_olt_top.sv`
+   arms its reused `xgspon_olt_bit_aligner` two ways — an automatic,
+   SOP-engine-derived schedule, and a software-driven manual fallback that
+   fires early with a real, register-configured `grant_size`. The analyzer
+   only had the automatic path, which was found to fire ~165us late for
+   early/first grants in this system's real timing (confirmed: `dut_olt`'s
+   own internal automatic arm has the identical lateness — OLT is just
+   insured against it ever mattering). Without a fallback, the shared bit
+   aligner's unconditional delimiter search would lock onto a real burst
+   before ever being meaningfully armed, with `grant_size` still at its
+   reset value of 0 — an unsigned underflow that tries to capture 262,144
+   words instead of the real burst's few dozen. Fixed by adding the same
+   manual-arm mechanism to `ana/rtl/xgspon_ana_top.sv` (see
+   `ana/doc/XGSPON_ANALYZER_FPGA_CORE.md`'s "Manual US arm"), driven by the
+   existing `US_RX_START` register pulse.
+2. Two CDC bugs surfaced building that mechanism: a manual-arm config CDC
+   bus declared 100 bits wide for an 85-bit packed value (shifting every
+   field above `grant_size` by 15 bits), and the arm-pulse CDC racing ahead
+   of the DMA-busy-flag CDC it depends on into the same clock domain
+   (fixed with the same 2-cycle head-start delay idiom already used
+   elsewhere in this file for `ds_grant_send_toggle`).
+3. **`xgspon_ana_us_capture.sv`'s payload-word counter only reset on
+   `arm_pulse`.** Correct when one arm covers exactly one burst, but not
+   once a single early manual arm can legitimately cover multiple real
+   bursts — the second burst's words appended past where the first burst's
+   ended instead of starting over, while the drain path always read from a
+   fixed base, silently re-emitting the first burst's payload for every
+   capture after it. Fixed by also resetting on `rs_tlast`.
+4. Relatedly, the record's Alloc-ID/StartTime/BurstProfile context was
+   latched at arm time — correct for the automatic path (arm and real
+   content are synchronized) but not the manual path (arm fires before any
+   real content has necessarily been decoded yet). Fixed by continuously
+   tracking that context through each burst's full duration instead of
+   snapshotting once.
+
+See `tb_xgspon_system.sv`'s own inline comments (search `ANALYZER US
+MATCH`) for the full timestamped bisection trail behind each of these.
 
 ## Topology
 

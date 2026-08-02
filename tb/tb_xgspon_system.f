@@ -28,5 +28,12 @@
 ../onu/rtl/xgspon_onu_alloc_id_manager.sv
 ../onu/rtl/xgspon_onu_activation_fsm.sv
 ../onu/rtl/xgspon_onu_top.sv
+../olt/rtl/xgspon_rs_decoder32.sv
 xgspon_medium_model.sv
+../ana/rtl/xgspon_ana_regs.sv
+../ana/rtl/xgspon_ana_dma128_wr.sv
+../ana/rtl/xgspon_ana_xgem_report.sv
+../ana/rtl/xgspon_ana_ds_capture.sv
+../ana/rtl/xgspon_ana_us_capture.sv
+../ana/rtl/xgspon_ana_top.sv
 tb_xgspon_system.sv

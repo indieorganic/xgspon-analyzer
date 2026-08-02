@@ -397,6 +397,117 @@ module tb_xgspon_system;
   assign onu2_ma_bready = 1'b1;
 
   // ==========================================================================
+  // Analyzer DUT (xgspon_ana_top) + AXI4-Lite/AXI4 write-only BFM (DS + US).
+  // Passive listener: RX-only, never transmits (no gthtxn/gthtxp at its
+  // boundary), no AXI4 read channel (m_axi_ds_*/m_axi_us_* are write-only
+  // masters -- see ana/doc/XGSPON_ANALYZER_FPGA_CORE.md). The write-only BFM
+  // shape below is adapted directly from ana/tb/tb_xgspon_ana_top.sv's own
+  // ds_write_active/us_write_active blocks (the exact same pattern that
+  // core's own standalone regression already proved), just targeting
+  // dedicated ana_ds_mem/ana_us_mem arrays instead of that testbench's
+  // single shared memory[].
+  // ==========================================================================
+  reg  [11:0] ana_awaddr=0, ana_araddr=0; reg ana_awvalid=0, ana_arvalid=0;
+  wire ana_awready, ana_arready;
+  reg  [31:0] ana_wdata=0; reg [3:0] ana_wstrb=0; reg ana_wvalid=0; wire ana_wready;
+  wire [1:0]  ana_bresp, ana_rresp; wire ana_bvalid, ana_rvalid;
+  reg ana_bready=1, ana_rready=1; wire [31:0] ana_rdata; wire ana_irq;
+
+  wire [IW-1:0] ana_ds_awid; wire [AW-1:0] ana_ds_awaddr; wire [7:0] ana_ds_awlen; wire [2:0] ana_ds_awsize;
+  wire [1:0] ana_ds_awburst; wire ana_ds_awvalid; reg ana_ds_awready=0;
+  wire [127:0] ana_ds_wdata; wire [15:0] ana_ds_wstrb; wire ana_ds_wlast, ana_ds_wvalid; reg ana_ds_wready=0;
+  reg [IW-1:0] ana_ds_bid=1; reg [1:0] ana_ds_bresp=0; reg ana_ds_bvalid=0; wire ana_ds_bready;
+  wire [3:0] ana_ds_awcache; wire [2:0] ana_ds_awprot; wire [3:0] ana_ds_awqos;
+
+  wire [IW-1:0] ana_us_awid; wire [AW-1:0] ana_us_awaddr; wire [7:0] ana_us_awlen; wire [2:0] ana_us_awsize;
+  wire [1:0] ana_us_awburst; wire ana_us_awvalid; reg ana_us_awready=0;
+  wire [127:0] ana_us_wdata; wire [15:0] ana_us_wstrb; wire ana_us_wlast, ana_us_wvalid; reg ana_us_wready=0;
+  reg [IW-1:0] ana_us_bid=1; reg [1:0] ana_us_bresp=0; reg ana_us_bvalid=0; wire ana_us_bready;
+  wire [3:0] ana_us_awcache; wire [2:0] ana_us_awprot; wire [3:0] ana_us_awqos;
+
+  byte unsigned ana_ds_mem[0:4095];
+  byte unsigned ana_us_mem[0:4095];
+
+  xgspon_ana_top #(.AXI_ADDR_WIDTH(AW), .AXI_ID_WIDTH(IW)) dut_ana (
+    .axi_aclk(axi_aclk), .axi_aresetn(axi_aresetn),
+    .gtwiz_reset_clk(gtwiz_reset_clk), .gtwiz_reset(gtwiz_reset),
+    .mgtrefclk0_ds_p(1'b0), .mgtrefclk0_ds_n(1'b1), .ds_gthrxn(1'b0), .ds_gthrxp(1'b1),
+    .mgtrefclk0_us_p(1'b0), .mgtrefclk0_us_n(1'b1), .us_gthrxn(1'b0), .us_gthrxp(1'b1),
+    .irq(ana_irq),
+    .s_axil_awaddr(ana_awaddr), .s_axil_awvalid(ana_awvalid), .s_axil_awready(ana_awready),
+    .s_axil_wdata(ana_wdata), .s_axil_wstrb(ana_wstrb), .s_axil_wvalid(ana_wvalid), .s_axil_wready(ana_wready),
+    .s_axil_bresp(ana_bresp), .s_axil_bvalid(ana_bvalid), .s_axil_bready(ana_bready),
+    .s_axil_araddr(ana_araddr), .s_axil_arvalid(ana_arvalid), .s_axil_arready(ana_arready),
+    .s_axil_rdata(ana_rdata), .s_axil_rresp(ana_rresp), .s_axil_rvalid(ana_rvalid), .s_axil_rready(ana_rready),
+    .m_axi_ds_awid(ana_ds_awid), .m_axi_ds_awaddr(ana_ds_awaddr), .m_axi_ds_awlen(ana_ds_awlen), .m_axi_ds_awsize(ana_ds_awsize),
+    .m_axi_ds_awburst(ana_ds_awburst), .m_axi_ds_awvalid(ana_ds_awvalid), .m_axi_ds_awready(ana_ds_awready),
+    .m_axi_ds_wdata(ana_ds_wdata), .m_axi_ds_wstrb(ana_ds_wstrb), .m_axi_ds_wlast(ana_ds_wlast),
+    .m_axi_ds_wvalid(ana_ds_wvalid), .m_axi_ds_wready(ana_ds_wready),
+    .m_axi_ds_bid(ana_ds_bid), .m_axi_ds_bresp(ana_ds_bresp), .m_axi_ds_bvalid(ana_ds_bvalid), .m_axi_ds_bready(ana_ds_bready),
+    .m_axi_ds_awcache(ana_ds_awcache), .m_axi_ds_awprot(ana_ds_awprot), .m_axi_ds_awqos(ana_ds_awqos),
+    .m_axi_us_awid(ana_us_awid), .m_axi_us_awaddr(ana_us_awaddr), .m_axi_us_awlen(ana_us_awlen), .m_axi_us_awsize(ana_us_awsize),
+    .m_axi_us_awburst(ana_us_awburst), .m_axi_us_awvalid(ana_us_awvalid), .m_axi_us_awready(ana_us_awready),
+    .m_axi_us_wdata(ana_us_wdata), .m_axi_us_wstrb(ana_us_wstrb), .m_axi_us_wlast(ana_us_wlast),
+    .m_axi_us_wvalid(ana_us_wvalid), .m_axi_us_wready(ana_us_wready),
+    .m_axi_us_bid(ana_us_bid), .m_axi_us_bresp(ana_us_bresp), .m_axi_us_bvalid(ana_us_bvalid), .m_axi_us_bready(ana_us_bready),
+    .m_axi_us_awcache(ana_us_awcache), .m_axi_us_awprot(ana_us_awprot), .m_axi_us_awqos(ana_us_awqos));
+
+  task automatic ana_axil_write(input [11:0] address, input [31:0] value);
+    begin
+      @(posedge axi_aclk); ana_awaddr<=address; ana_wdata<=value; ana_wstrb<=4'hf; ana_awvalid<=1; ana_wvalid<=1;
+      while(!(ana_awready && ana_wready)) @(posedge axi_aclk);
+      @(posedge axi_aclk); ana_awvalid<=0; ana_wvalid<=0;
+      while(!ana_bvalid) @(posedge axi_aclk);
+      if (ana_bresp != 0) begin $error("ANA AXIL write error at %h", address); errors++; end
+    end
+  endtask
+  task automatic ana_axil_read(input [11:0] address, output [31:0] value);
+    begin
+      @(posedge axi_aclk); ana_araddr<=address; ana_arvalid<=1;
+      while(!ana_arready) @(posedge axi_aclk);
+      @(posedge axi_aclk); ana_arvalid<=0;
+      while(!ana_rvalid) @(posedge axi_aclk); value=ana_rdata;
+      if (ana_rresp != 0) begin $error("ANA AXIL read error at %h", address); errors++; end
+    end
+  endtask
+
+  reg ana_ds_write_active=0; integer ana_ds_write_addr, ana_ds_write_count, ana_ds_write_len, adj;
+  always @(posedge axi_aclk) begin
+    ana_ds_awready <= !ana_ds_write_active && !ana_ds_bvalid;
+    if (ana_ds_awvalid && ana_ds_awready) begin
+      ana_ds_write_active<=1; ana_ds_write_addr<=ana_ds_awaddr; ana_ds_write_count<=0; ana_ds_write_len<=ana_ds_awlen;
+    end
+    ana_ds_wready <= ana_ds_write_active;
+    if (ana_ds_wvalid && ana_ds_wready) begin
+      for (adj=0; adj<16; adj=adj+1) if (ana_ds_wstrb[adj]) ana_ds_mem[ana_ds_write_addr+adj] <= ana_ds_wdata[adj*8+:8];
+      if (ana_ds_wlast) begin
+        if (ana_ds_write_count != ana_ds_write_len) begin $error("ANA DS: early WLAST"); errors++; end
+        ana_ds_write_active<=0; ana_ds_bvalid<=1;
+      end else begin ana_ds_write_addr<=ana_ds_write_addr+16; ana_ds_write_count<=ana_ds_write_count+1; end
+    end
+    if (ana_ds_bvalid && ana_ds_bready) ana_ds_bvalid<=0;
+  end
+  assign ana_ds_bready = 1'b1;
+
+  reg ana_us_write_active=0; integer ana_us_write_addr, ana_us_write_count, ana_us_write_len, auj;
+  always @(posedge axi_aclk) begin
+    ana_us_awready <= !ana_us_write_active && !ana_us_bvalid;
+    if (ana_us_awvalid && ana_us_awready) begin
+      ana_us_write_active<=1; ana_us_write_addr<=ana_us_awaddr; ana_us_write_count<=0; ana_us_write_len<=ana_us_awlen;
+    end
+    ana_us_wready <= ana_us_write_active;
+    if (ana_us_wvalid && ana_us_wready) begin
+      for (auj=0; auj<16; auj=auj+1) if (ana_us_wstrb[auj]) ana_us_mem[ana_us_write_addr+auj] <= ana_us_wdata[auj*8+:8];
+      if (ana_us_wlast) begin
+        if (ana_us_write_count != ana_us_write_len) begin $error("ANA US: early WLAST"); errors++; end
+        ana_us_write_active<=0; ana_us_bvalid<=1;
+      end else begin ana_us_write_addr<=ana_us_write_addr+16; ana_us_write_count<=ana_us_write_count+1; end
+    end
+    if (ana_us_bvalid && ana_us_bready) ana_us_bvalid<=0;
+  end
+  assign ana_us_bready = 1'b1;
+
+  // ==========================================================================
   // Medium: word-level pass-through via hierarchical procedural assignment.
   // Downstream is a broadcast tap: the OLT's transmitted word fans out to
   // both ONU1's and ONU2's rx_usrclk2_out-sampled userdata_rx_out (each ONU
@@ -474,6 +585,21 @@ module tb_xgspon_system;
     dut_olt.gth_i.userdata_rx_out <=
         onu2_mux_select ? dut_onu2.gth_i.userdata_tx_in : dut_onu1.gth_i.userdata_tx_in;
 
+  // dut_ana: passive analyzer, tapping both mediums the same way the real
+  // endpoints do. DS tap sees the same broadcast source ONU1/ONU2 see
+  // (always connected from time 0, unlike ONU2's onu2_ds_connected gating --
+  // a real analyzer tap is plugged in before the link comes up). US tap sees
+  // EXACTLY the same arbitrated signal the OLT's own gth_i.userdata_rx_out
+  // receives (same onu2_mux_select expression, same sources): it's tapping
+  // the same medium, not an independently-arbitrated copy. dut_ana's
+  // presence does not affect onu2_mux_select's own arbitration -- it is a
+  // passive listener that never transmits, so it contributes no
+  // phy_encap_tvalid-equivalent signal to the mux logic above.
+  always @(posedge dut_ana.gth_ds_i.rx_usrclk2_out)
+    dut_ana.gth_ds_i.userdata_rx_out <= dut_olt.gth_i.userdata_tx_in;
+  always @(posedge dut_ana.gth_us_i.rx_usrclk2_out)
+    dut_ana.gth_us_i.userdata_rx_out <=
+        onu2_mux_select ? dut_onu2.gth_i.userdata_tx_in : dut_onu1.gth_i.userdata_tx_in;
 
   // ==========================================================================
   // Byte-array helpers (shared by the OLT/ONU1 memories and the staging
@@ -510,6 +636,12 @@ module tb_xgspon_system;
   endtask
   function automatic logic [31:0] get_word_olt(input integer addr);
     get_word_olt = {olt_mem[addr+3], olt_mem[addr+2], olt_mem[addr+1], olt_mem[addr]};
+  endfunction
+  function automatic logic [31:0] get_word_ana_ds(input integer addr);
+    get_word_ana_ds = {ana_ds_mem[addr+3], ana_ds_mem[addr+2], ana_ds_mem[addr+1], ana_ds_mem[addr]};
+  endfunction
+  function automatic logic [31:0] get_word_ana_us(input integer addr);
+    get_word_ana_us = {ana_us_mem[addr+3], ana_us_mem[addr+2], ana_us_mem[addr+1], ana_us_mem[addr]};
   endfunction
 
   // ==========================================================================
@@ -724,6 +856,37 @@ module tb_xgspon_system;
         onu2_axil_read(12'h014, v);
         if (v[bit_index]) found = 1;
       end
+    end
+  endtask
+
+  // Analyzer's IRQ_STATUS bit layout (per ana/doc/XGSPON_ANALYZER_FPGA_CORE.md's
+  // register map) differs from OLT/ONU's: bit0=ds_done, bit1=us_done,
+  // bit2=dma_error -- NOT the tx_done/rx_done/dma_error bit1/2/3 layout
+  // OLT/ONU use. One combined mask-wait task (rather than two separate
+  // single-bit polling tasks racing each other over the same shared AXI-Lite
+  // bus) avoids two concurrent background tasks driving ana_araddr/ana_arvalid
+  // at once.
+  task automatic ana_wait_irq_mask(input [2:0] mask, input integer timeout_iters, output bit found);
+    reg [31:0] v; integer t;
+    begin
+      found = 0;
+      for (t = 0; t < timeout_iters && !found; t = t + 1) begin
+        ana_axil_read(12'h014, v);
+        if ((v[2:0] & mask) == mask) found = 1;
+      end
+    end
+  endtask
+
+  bit ana_done_flag = 1'b0;
+  task automatic ana_wait_both_done;
+    bit found;
+    begin
+      ana_wait_irq_mask(3'b011, 800000, found); // bit0 ds_done, bit1 us_done
+      if (found) begin
+        ana_done_flag = 1'b1;
+        $display("[%0t] TB: analyzer DS_DONE+US_DONE observed", $time);
+      end else
+        $display("[%0t] TB: analyzer DS_DONE/US_DONE TIMEOUT", $time);
     end
   endtask
 
@@ -1038,9 +1201,33 @@ module tb_xgspon_system;
   localparam integer EXPECTED_US_BURSTS = 2;
   byte unsigned ds_golden_header[0:NUM_FRAMES-1][0:DS_HEADER_BYTES-1];
 
+  // ------------------------------------------------------------------------
+  // Analyzer capture buffer plan: sized as an exact multiple of each fixed
+  // record size (432B DS, 288B US per ana/doc/XGSPON_ANALYZER_FPGA_CORE.md),
+  // one record per frame/burst this Stage A stimulus produces. dut_ana's DS
+  // tap is always connected (see the medium-tap comment above), so it
+  // captures the same NUM_FRAMES frames ONU1 does, in the same order;
+  // its own SOP engine derives the same EXPECTED_US_BURSTS grant schedule
+  // from that same downstream content, so its US captures line up with the
+  // OLT's own (capture 0 = ONU1's burst, capture 1 = ONU2's burst).
+  // ------------------------------------------------------------------------
+  localparam [AW-1:0] ANA_DS_ADDR = 40'h00_0000;
+  localparam [AW-1:0] ANA_US_ADDR = 40'h00_0000;
+  localparam integer  ANA_DS_RECORD_BYTES = 432;
+  localparam integer  ANA_US_RECORD_BYTES = 288;
+  localparam integer  ANA_DS_NUM_RECORDS = NUM_FRAMES;
+  localparam integer  ANA_US_NUM_RECORDS = EXPECTED_US_BURSTS;
+
+  function automatic logic [31:0] get_word_ds1cap(input integer frame, input integer addr);
+    get_word_ds1cap = {ds1_capture[frame][addr+3], ds1_capture[frame][addr+2],
+                        ds1_capture[frame][addr+1], ds1_capture[frame][addr]};
+  endfunction
+
   integer fidx;
   bit ds1_ok, ds2_ok, us_ok;
   integer ds1_mismatches, ds2_mismatches;
+  bit ana_ds_match = 1'b0, ana_us_match = 1'b0;
+  integer us_found_off0 = -1, us_found_off1 = -1;
 
   initial begin
     // ------------------------------------------------------------------
@@ -1105,6 +1292,36 @@ module tb_xgspon_system;
     onu2_axil_write(12'h008, 32'h1 | 32'h4 | 32'h8); // enable + tx_start + rx_start
 
     // ------------------------------------------------------------------
+    // Configure and arm the analyzer's two capture DMAs EARLY, before the
+    // OLT begins transmitting -- same principle as arming ONU1/ONU2 above.
+    // Per doc/XGSPON_ANALYZER_FPGA_CORE.md's "DMA operation" section, the
+    // decode chain runs continuously once CONTROL.ENABLE is set (there is no
+    // separate "start decoding"); DS_RX_START/US_RX_START only gate whether
+    // a completed record gets DMA'd out, so arming both before real traffic
+    // starts is required to not skip the very first frame/burst.
+    // ------------------------------------------------------------------
+    ana_axil_write(12'h008, 32'h1); // CONTROL: enable core
+    ana_axil_write(12'h020, ANA_DS_ADDR[31:0]); ana_axil_write(12'h024, 32'h0);
+    ana_axil_write(12'h028, ANA_DS_NUM_RECORDS * ANA_DS_RECORD_BYTES);
+    ana_axil_write(12'h030, ANA_US_ADDR[31:0]); ana_axil_write(12'h034, 32'h0);
+    ana_axil_write(12'h038, ANA_US_NUM_RECORDS * ANA_US_RECORD_BYTES);
+    // GRANT_TEQD.default_grant_size: feeds the analyzer's manual US
+    // bit-aligner arm fallback (see ana/rtl/xgspon_ana_top.sv's
+    // us_manual_arm/us_manual_grant_size_cfg) the same way OLT's own manual
+    // arm is fed a real expected size -- OLT derives its manual grant_size
+    // from RX_LENGTH (already configured to UPSTREAM_PAYLOAD_BYTES above),
+    // but the analyzer's RX_LENGTH means something different (capture
+    // buffer size in fixed 288-byte records, not one burst's payload
+    // bytes), so it needs this separate, dedicated field instead. Without
+    // this write the register stays at its reset default (32, i.e. 512
+    // bytes) instead of this test's real 4 (64 bytes), and the manual arm
+    // tells the bit-aligner to search for a burst 8x longer than the real
+    // one, corrupting the capture.
+    ana_axil_write(12'h054, {16'd200, GRANT_SIZE});
+    ana_axil_write(12'h014, 32'h7); // clear IRQ_STATUS (ds_done|us_done|dma_error)
+    ana_axil_write(12'h008, 32'h1 | 32'h4 | 32'h8); // enable + ds_rx_start + us_rx_start
+
+    // ------------------------------------------------------------------
     // Configure and start the OLT: TX the combined NUM_FRAMES-frame buffer
     // in ONE continuous transfer (see MAX_FRAMES comment above for why),
     // and arm the first upstream-burst RX capture slot.
@@ -1125,6 +1342,7 @@ module tb_xgspon_system;
       onu1_ds_monitor(NUM_FRAMES);
       onu2_ds_monitor(NUM_FRAMES - 1);
       olt_us_monitor(EXPECTED_US_BURSTS);
+      ana_wait_both_done();
     join_none
 
     // ONU2 joins the downstream medium 2us into the run: well after frame
@@ -1147,7 +1365,8 @@ module tb_xgspon_system;
       begin : wait_captures
         wait (ds1_capture_count >= NUM_FRAMES &&
               ds2_capture_count >= (NUM_FRAMES - 1) &&
-              us_capture_count >= EXPECTED_US_BURSTS);
+              us_capture_count >= EXPECTED_US_BURSTS &&
+              ana_done_flag);
       end
       begin
         #3_000_000;
@@ -1192,6 +1411,59 @@ module tb_xgspon_system;
     if (!ds2_ok) errors = errors + 1;
     $display("[%0t] TB: ONU2 DS captures=%0d/%0d, mismatches=%0d", $time, ds2_capture_count, NUM_FRAMES-1, ds2_mismatches);
 
+    // ------------------------------------------------------------------
+    // Analyzer DS comparison: dut_ana's own DS capture records (432B each,
+    // in ana_ds_mem starting at ANA_DS_ADDR) vs. ONU1's already-verified
+    // bit-exact DS header capture (ds1_capture[], same 116-byte layout as
+    // onu1_mem: word0=hlend_raw, words1-16=8 raw BWmap allocation entries
+    // (16 words), words17-28=12 raw PLOAM words for 1 message -- confirmed
+    // by direct RTL trace that ONU's legacy header-monitor path and the
+    // analyzer's own onu_ds_framing_engine instance are both pure
+    // passthroughs of the same raw wire words, no HEC correction in either
+    // path). The analyzer's own record truncates BWmap to its first 4
+    // allocation entries (8 words, BWMAP_CAP) and captures all 12 real
+    // PLOAM words (well under its 24-word PLOAM_CAP) -- see
+    // ana/doc/XGSPON_ANALYZER_FPGA_CORE.md's "Captured record format".
+    // dut_ana's DS tap is always connected (unlike ONU2), so its frame
+    // ordering matches ONU1's/ds1_capture[]'s directly, frame-for-frame.
+    // ------------------------------------------------------------------
+    begin : ana_ds_check
+      integer f, w, ana_base;
+      integer ana_hlend_mismatches, ana_bwmap_mismatches, ana_ploam_mismatches;
+      integer ana_bwmap_words_checked, ana_ploam_words_checked;
+      bit ana_ds_ok;
+      ana_ds_ok = (ds1_capture_count >= NUM_FRAMES);
+      ana_hlend_mismatches = 0; ana_bwmap_mismatches = 0; ana_ploam_mismatches = 0;
+      ana_bwmap_words_checked = 0; ana_ploam_words_checked = 0;
+      for (f = 0; f < NUM_FRAMES && f < ds1_capture_count; f = f + 1) begin
+        ana_base = f * ANA_DS_RECORD_BYTES;
+        // hlend_raw: record word[1] = byte offset 4; ds1_capture word 0 = byte offset 0
+        if (get_word_ana_ds(ana_base + 4) !== get_word_ds1cap(f, 0))
+          ana_hlend_mismatches = ana_hlend_mismatches + 1;
+        // BWmap: record words[10:17] = byte offset 40 (8 words, first 4 allocations);
+        // ds1_capture's matching 8 words start at byte offset 4.
+        for (w = 0; w < 8; w = w + 1) begin
+          ana_bwmap_words_checked = ana_bwmap_words_checked + 1;
+          if (get_word_ana_ds(ana_base + 40 + w*4) !== get_word_ds1cap(f, 4 + w*4))
+            ana_bwmap_mismatches = ana_bwmap_mismatches + 1;
+        end
+        // PLOAM: record words[18:41], first 12 real words = byte offset 72;
+        // ds1_capture's matching 12 words start at byte offset 68.
+        for (w = 0; w < 12; w = w + 1) begin
+          ana_ploam_words_checked = ana_ploam_words_checked + 1;
+          if (get_word_ana_ds(ana_base + 72 + w*4) !== get_word_ds1cap(f, 68 + w*4))
+            ana_ploam_mismatches = ana_ploam_mismatches + 1;
+        end
+      end
+      if ((ana_hlend_mismatches != 0) || (ana_bwmap_mismatches != 0) || (ana_ploam_mismatches != 0))
+        ana_ds_ok = 0;
+      if (!ana_ds_ok) errors = errors + 1;
+      $display("[%0t] TB: ANALYZER DS MATCH: frames=%0d hlend_mismatches=%0d bwmap_words=%0d(mismatches=%0d) ploam_words=%0d(mismatches=%0d), %s",
+                $time, NUM_FRAMES, ana_hlend_mismatches, ana_bwmap_words_checked, ana_bwmap_mismatches,
+                ana_ploam_words_checked, ana_ploam_mismatches, ana_ds_ok ? "all bit-exact" : "MISMATCH");
+      ana_ds_match = ana_ds_ok;
+    end
+
     // Upstream burst scoreboard: capture 0 = ONU1's burst (from frame 1),
     // capture 1 = ONU2's burst (from frame 2) -- deterministic ordering
     // since ONU2 cannot transmit before it joins after frame 1.
@@ -1199,6 +1471,7 @@ module tb_xgspon_system;
     if (EXPECTED_US_BURSTS >= 1) begin
       if (us_capture_count >= 1) begin
         i = find_pattern_words(us_capture_addr[0], us_capture_bytes[0] + 64, upstream_pattern(0));
+        us_found_off0 = i;
         if (i < 0) begin us_ok = 0; $display("[%0t] TB: ONU1 upstream burst pattern NOT found", $time); end
         else $display("[%0t] TB: ONU1 upstream burst received bit-exact at offset +%0d", $time, i);
       end else us_ok = 0;
@@ -1206,6 +1479,7 @@ module tb_xgspon_system;
     if (EXPECTED_US_BURSTS >= 2) begin
       if (us_capture_count >= 2) begin
         i = find_pattern_words(us_capture_addr[1], us_capture_bytes[1] + 64, upstream_pattern2(0));
+        us_found_off1 = i;
         if (i < 0) begin
           us_ok = 0;
           $display("[%0t] TB: ONU2 upstream burst pattern NOT found", $time);
@@ -1220,18 +1494,63 @@ module tb_xgspon_system;
     end
     if (!us_ok) errors = errors + 1;
 
+    // ------------------------------------------------------------------
+    // Analyzer US comparison: dut_ana's own US capture records (288B each,
+    // in ana_us_mem starting at ANA_US_ADDR) vs. the OLT's own DMA'd-out
+    // captured upstream burst content (olt_mem, at the exact byte offsets
+    // already located and proven bit-exact above via find_pattern_words --
+    // us_found_off0/1). Per the doc, RS decode is a straight passthrough for
+    // this stimulus's profile-0/no-FEC bursts on both the OLT's own path and
+    // the analyzer's, so word content and count should match exactly.
+    // Record 0 = ONU1's burst (from frame 1's grant), record 1 = ONU2's
+    // burst (from frame 2's grant): same deterministic ordering the OLT's
+    // own captures use, since dut_ana derives its grant schedule from the
+    // same downstream content in the same order.
+    // ------------------------------------------------------------------
+    begin : ana_us_check
+      integer w, ana_base;
+      integer ana_us_mismatches0, ana_us_mismatches1, ana_us_words_checked;
+      bit ana_us_ok;
+      ana_us_ok = 1'b1;
+      ana_us_mismatches0 = 0; ana_us_mismatches1 = 0; ana_us_words_checked = 0;
+      if ((us_found_off0 >= 0) && (us_capture_count >= 1)) begin
+        ana_base = 0 * ANA_US_RECORD_BYTES;
+        for (w = 0; w < UPSTREAM_PAYLOAD_WORDS; w = w + 1) begin
+          ana_us_words_checked = ana_us_words_checked + 1;
+          if (get_word_ana_us(ana_base + 32 + w*4) !== get_word_olt(us_capture_addr[0] + us_found_off0 + w*4))
+            ana_us_mismatches0 = ana_us_mismatches0 + 1;
+        end
+      end else ana_us_ok = 1'b0;
+      if ((us_found_off1 >= 0) && (us_capture_count >= 2)) begin
+        ana_base = 1 * ANA_US_RECORD_BYTES;
+        for (w = 0; w < UPSTREAM_PAYLOAD_WORDS; w = w + 1) begin
+          ana_us_words_checked = ana_us_words_checked + 1;
+          if (get_word_ana_us(ana_base + 32 + w*4) !== get_word_olt(us_capture_addr[1] + us_found_off1 + w*4))
+            ana_us_mismatches1 = ana_us_mismatches1 + 1;
+        end
+      end else ana_us_ok = 1'b0;
+      if ((ana_us_mismatches0 != 0) || (ana_us_mismatches1 != 0)) ana_us_ok = 1'b0;
+      if (!ana_us_ok) errors = errors + 1;
+      $display("[%0t] TB: ANALYZER US MATCH: payload_words=%0d (burst0 mismatches=%0d, burst1 mismatches=%0d), %s",
+                $time, ana_us_words_checked, ana_us_mismatches0, ana_us_mismatches1,
+                ana_us_ok ? "all bit-exact" : "MISMATCH");
+      ana_us_match = ana_us_ok;
+    end
+
     if (medium_collision_count != 0)
       $display("[%0t] TB: medium collision count = %0d (expected 0)", $time, medium_collision_count);
 
     $display("============================================================");
     if (errors == 0)
-      $display("STAGE A TEST PASSED: ONU1 DS=%0d/%0d, ONU2 DS=%0d/%0d, US bursts=%0d/%0d, collisions=%0d, errors=%0d",
+      $display("STAGE A TEST PASSED: ONU1 DS=%0d/%0d, ONU2 DS=%0d/%0d, US bursts=%0d/%0d, collisions=%0d, errors=%0d, analyzer DS match=%0s, analyzer US match=%0s",
                 ds1_capture_count, NUM_FRAMES, ds2_capture_count, NUM_FRAMES-1,
-                us_capture_count, EXPECTED_US_BURSTS, medium_collision_count, errors);
+                us_capture_count, EXPECTED_US_BURSTS, medium_collision_count, errors,
+                ana_ds_match ? "yes" : "no", ana_us_match ? "yes" : "no");
     else
-      $display("STAGE A TEST FAILED: ONU1 DS=%0d/%0d, ONU2 DS=%0d/%0d, US bursts=%0d/%0d, collisions=%0d, errors=%0d",
+      $display("STAGE A TEST FAILED: ONU1 DS=%0d/%0d, ONU2 DS=%0d/%0d, US bursts=%0d/%0d, collisions=%0d, errors=%0d, analyzer DS match=%0s, analyzer US match=%0s",
                 ds1_capture_count, NUM_FRAMES, ds2_capture_count, NUM_FRAMES-1,
-                us_capture_count, EXPECTED_US_BURSTS, medium_collision_count, errors);
+                us_capture_count, EXPECTED_US_BURSTS, medium_collision_count, errors,
+                ana_ds_match ? "yes" : "no", ana_us_match ? "yes" : "no");
     $display("============================================================");
     $finish(errors != 0);
   end
@@ -1241,5 +1560,77 @@ module tb_xgspon_system;
     $display("[%0t] TB: FATAL global timeout", $time);
     $fatal(1, "global timeout");
   end
+
+// ==========================================================================
+// History of "ANALYZER US MATCH" (kept as a permanent record, same
+// convention as `DEBUG_STALL` above). FIXED -- three stacked bugs, found
+// and fixed in that order by bisecting with the `ifdef DEBUG_ANA`
+// instrumentation below plus temporary probes (since removed):
+//
+// 1. olt/rtl/xgspon_olt_bit_aligner.sv's delimiter search is UNCONDITIONAL
+//    (compared every cycle regardless of whether it's ever been armed), and
+//    its `active_delimiter` reset default (`{DELIMITER,32'd0}` =
+//    `64'hA37670C900000000`) is IDENTICAL to this stimulus's real profile-0
+//    delimiter -- so a real burst's delimiter matched even with zero prior
+//    arming, confirmed via dut_ana.us_locked and dut_olt's own bit_aligner
+//    locking at the identical timestamp (36014000ps). With `grant_size`
+//    still 0 at that accidental lock, the ALLOC-state counter's
+//    `grant_size-1` underflowed (16-bit unsigned) to 65535, swallowing
+//    262144 words (~843us) into one bogus capture. `xgspon_olt_top.sv` is
+//    immune only because a testbench-driven manual-arm fallback
+//    (`grant_size_in_valid = grant_arm_auto | rx_arm`) fires early with a
+//    real `grant_size`; `xgspon_ana_top.sv` had no equivalent. Fixed by
+//    gating the bit-aligner's `rxdata_in` itself (`us_armed_once`) so the
+//    search cannot see real wire data -- only a safe constant idle pattern
+//    -- until the very first legitimate arm, automatic or manual, has
+//    fired (see xgspon_ana_top.sv's `us_armed_once`/`us_bit_aligner_rxdata`).
+//
+// 2. Fixing (1) exposed that `xgspon_olt_sop_engine`'s TEqD-derived
+//    automatic arm is *itself* ~165us late for early/first grants in this
+//    test's timing (confirmed identical lateness in dut_olt's own internal
+//    `grant_arm_auto`, which OLT simply never depends on because of its
+//    manual-arm insurance). `xgspon_ana_top.sv` gained the equivalent
+//    insurance: a manual-arm fallback (`us_manual_arm`) driven by the
+//    existing `US_RX_START` register pulse (which previously only gated
+//    DMA capture), sourced from the previously-unwired `GRANT_TEQD`/
+//    `PROFILE0` registers (`us_manual_grant_size_cfg`/
+//    `us_manual_delimiter_cfg` etc.), OR'd with the automatic path exactly
+//    like OLT's `grant_size_in_valid` mux. The system testbench now also
+//    writes `GRANT_TEQD` (offset 0x054) with this test's real grant size
+//    before arming, mirroring how it already configures OLT's own
+//    `RX_LENGTH` for the same purpose.
+//
+// 3. Two CDC/logic bugs surfaced getting (2) working: the manual-arm CDC
+//    bus was declared 100 bits wide for an 85-bit packed value (shifting
+//    every field above grant_size by 15 bits -- fixed by correcting
+//    WIDTH/slice indices), and `us_dma_rx_busy`'s own CDC into the US
+//    domain raced the arm-pulse CDC sharing the same trigger edge, letting
+//    the arm pulse win and latch `capturing<=0` before the busy flag
+//    arrived (fixed with the same 2-cycle head-start delay idiom already
+//    used for `ds_grant_send_toggle`, applied to `us_manual_arm_toggle`).
+//
+// 4. A final bug in `ana/rtl/xgspon_ana_us_capture.sv`: its payload-word
+//    counter only reset on `arm_pulse`, which is correct when one arm
+//    covers exactly one burst but not when a single early manual arm
+//    covers multiple real bursts (as it now legitimately does) -- the
+//    second burst's words appended past the first's instead of starting
+//    over, while the drain path always read from the fixed base, silently
+//    re-emitting the first burst's payload for every capture after it.
+//    Fixed by also resetting the counter on `rs_tlast`.
+// ==========================================================================
+`ifdef DEBUG_ANA
+  always @(dut_ana.us_bit_aligner_locked)
+    $display("[%0t] DBG ana us_locked -> %0d", $time, dut_ana.us_bit_aligner_locked);
+  always @(posedge dut_ana.ds_rx_usrclk)
+    if (dut_ana.us_grant_arm)
+      $display("[%0t] DBG ana us_grant_arm pulse (ds domain) grant_size_cdc=%0d", $time, dut_ana.us_grant_size_cdc);
+
+  always @(dut_olt.bit_aligner_i.locked)
+    $display("[%0t] DBG OLT bit_aligner locked -> %0d", $time, dut_olt.bit_aligner_i.locked);
+  always @(posedge dut_olt.rx_usrclk)
+    if (dut_olt.grant_size_in_valid)
+      $display("[%0t] DBG OLT grant_size_in_valid: auto=%0d rx_arm=%0d grant_size_mux=%0d",
+                 $time, dut_olt.grant_arm_auto, dut_olt.rx_arm, dut_olt.grant_size_in_mux);
+`endif
 
 endmodule
