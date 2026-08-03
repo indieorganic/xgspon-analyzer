@@ -30,8 +30,7 @@ module tb_xgspon_system;
 
   localparam AW = 40;
   localparam IW = 4;
-  localparam string DS_FRAME_HEX =
-      "/data/XGS-PON_analyzer/xgspon_analyzer/tb/ds_frame.hex";
+  localparam string DS_FRAME_HEX = "ds_frame.hex";
   localparam integer FS_FRAME_LEN = 135432;
 
   // ------------------------------------------------------------------------
