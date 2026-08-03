@@ -240,20 +240,54 @@ module xgspon_olt_top #(
   // (xgspon_rs_decoder32) is intentionally not inserted here per the
   // integration scope for this change; the descrambler output feeds
   // rx_width_i directly, same as the block it replaces.
-  // grant_size_in_valid/grant_size_in/... are priority-muxed per cycle:
-  // whichever arm pulse (automatic grant_arm_auto vs manual rx_arm) is
-  // active this cycle supplies its own accompanying fields, so there is no
-  // stale-data risk from mixing sources across cycles.
+  //
+  // grant_size_in_valid/grant_size_in/... were originally priority-muxed
+  // purely per-cycle (whichever of grant_arm_auto/rx_arm pulsed THIS cycle
+  // supplies its fields) -- correct as far as it goes, but it does nothing
+  // to stop a LATER, unrelated grant_arm_auto pulse from silently
+  // overwriting xgspon_olt_bit_aligner's latched active_delimiter/
+  // grant_size sometime after a manual rx_arm correctly armed them for a
+  // specific expected burst but before that burst has actually arrived and
+  // been captured. Found empirically (tb/tb_xgspon_system.sv's "Stage R"
+  // work, see tb/SYSTEM_SIMULATION.md): xgspon_olt_sop_engine schedules
+  // from ANY structurally-valid BWmap allocation it sees on the downstream
+  // stream, regardless of which ONU (if any) ever admits/transmits for it
+  // -- so real, harmless-to-every-ONU allocation entries elsewhere in the
+  // same downstream content can still generate a real grant_arm_auto pulse
+  // that clobbers a still-relevant manual arm's correct grant_size with an
+  // unrelated one, corrupting the capture of the burst rx_arm was actually
+  // armed for.
+  //
+  // manual_dominant makes a manual arm STICKY: once rx_arm fires, further
+  // grant_arm_auto pulses are ignored (grant_size_in_valid only responds to
+  // rx_arm) until the armed-for capture actually completes (rx_locked
+  // falling, i.e. the bit aligner's own ALLOC->TAILER->SEARCH cycle
+  // finished, successfully or not) or another rx_arm re-arms it. Between
+  // captures (manual_dominant deasserted, the common/default state), the
+  // automatic path is unaffected and behaves exactly as before -- this
+  // only closes the specific window where a manual arm's own outstanding
+  // expectation was previously unprotected.
   // ==========================================================================
-  wire grant_size_in_valid = grant_arm_auto | rx_arm;
+  reg rx_locked_d1;
+  always @(posedge rx_usrclk) if(rx_reset) rx_locked_d1<=0; else rx_locked_d1<=rx_locked;
+  wire rx_locked_falling = rx_locked_d1 & ~rx_locked;
+  reg manual_dominant;
+  always @(posedge rx_usrclk) begin
+    if(rx_reset) manual_dominant<=0;
+    else if(rx_arm) manual_dominant<=1;
+    else if(rx_locked_falling) manual_dominant<=0;
+  end
+  wire grant_arm_auto_gated = grant_arm_auto & !manual_dominant;
+
+  wire grant_size_in_valid = grant_arm_auto_gated | rx_arm;
   // Manual/register path: rx_length_cdc is a byte count (RX_LENGTH register);
   // the ported bit aligner's grant_size_in is a count of 16-byte blocks, so
   // convert with a ceiling divide.
   wire [15:0] rx_grant_size_manual = rx_length_cdc[19:4] + |rx_length_cdc[3:0];
-  wire [15:0] grant_size_in_mux = grant_arm_auto ? grant_data_rx[15:0] : rx_grant_size_manual;
-  wire fec_enable_in_mux = grant_arm_auto ? grant_data_rx[16] : rx_profile0_fec_cdc;
-  wire [3:0] delimiter_length_in_mux = grant_arm_auto ? grant_data_rx[20:17] : rx_delimiter_length_cdc;
-  wire [63:0] delimiter_in_mux = grant_arm_auto ? grant_data_rx[84:21] : rx_delimiter_cdc;
+  wire [15:0] grant_size_in_mux = grant_arm_auto_gated ? grant_data_rx[15:0] : rx_grant_size_manual;
+  wire fec_enable_in_mux = grant_arm_auto_gated ? grant_data_rx[16] : rx_profile0_fec_cdc;
+  wire [3:0] delimiter_length_in_mux = grant_arm_auto_gated ? grant_data_rx[20:17] : rx_delimiter_length_cdc;
+  wire [63:0] delimiter_in_mux = grant_arm_auto_gated ? grant_data_rx[84:21] : rx_delimiter_cdc;
 
   wire [31:0] aligned_data; wire aligned_last,aligned_valid;
   xgspon_olt_bit_aligner bit_aligner_i(.clk(rx_usrclk),.rst(rx_reset),

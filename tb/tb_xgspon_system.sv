@@ -1057,83 +1057,53 @@ module tb_xgspon_system;
     if (dut_onu2.ds_sop_rx)
       $display("[%0t] DBG onu2 ds_sop_rx (RX-domain source pulse, pre-CDC)", $time);
   // ------------------------------------------------------------------
-  // UNRESOLVED: instrumentation left in place (gated, no effect on a normal
-  // run) for whoever picks up Stage R next -- see the report/
-  // SYSTEM_SIMULATION.md's "Stage R" section for the full writeup. Summary
-  // of where this investigation got to: with STAGE_R_ROUNDS temporarily
-  // raised to 1 and this block active, ONU2's real second upstream burst
-  // (a real, correctly-admitted discovery grant, identical in every
-  // structural respect to the one Stage A's own 2nd burst already proves
-  // works) is confirmed to physically reach dut_olt.gth_rx_data correctly
-  // (payload words matched the known-random content bit-for-bit), and
-  // dut_olt.bit_aligner_i's grant_size/active_delimiter are confirmed
-  // correctly armed (grant_size=4, delimiter=a37670c900000000, matching
-  // every prior successful capture) throughout the real burst's entire
-  // transmission window -- yet found_match never once evaluates true and
-  // state never leaves ST_SEARCH, so the burst is never captured. Two real,
-  // independently-confirmed contributing bugs were found and fixed along
-  // the way (both described in SYSTEM_SIMULATION.md): (1) this file's own
-  // apply_frame_overlay/neutralize logic could let ONU1 admit a stray real
-  // grant from ds_frame.hex's own content once past O2 -- fixed testbench-
-  // side; (2) tb/xgspon_medium_model.sv's xpm_fifo_axis behavioral stub
-  // silently dropped the AXI-Stream tuser field on every push/pop, which
-  // xgspon_onu_phy_encap.sv's BWmap admission scheduler depends on once a
-  // second grant needs its own pipeline slot -- fixed in xgspon_medium_model.sv.
-  // Fixing (2) got the grant to admit and the burst to physically fire
-  // cleanly (confirmed via dut_onu2.u_onu_phy_encap.send_state and the
-  // payload words landing on the wire), but the OLT's own capture of that
-  // burst still fails as described above. Whether this is a genuine RTL bug
-  // in xgspon_olt_bit_aligner.sv's delimiter search (never exercised with a
-  // THIRD real capture before this work) or something upstream of it
-  // (medium/CDC path) was not resolved within this session's time budget.
-  //
-  // FOLLOW-UP (next session): re-ran with STAGE_R_ROUNDS=1 and this block's
-  // debug print widened to also show onu1_active/mux_sel/mux_hold/
-  // onu2_txdata (dut_onu2.gth_i.userdata_tx_in, i.e. ONU2's own transmitted
-  // word BEFORE the medium/combiner touches it at all). Two new findings
-  // that narrow this further and partially contradict the "payload words
-  // matched" note above (that check must have sampled a different point in
-  // the pipeline, or a different run):
-  //   (a) dut_olt.bit_aligner_i.grant_size reads 1, not 4, throughout this
-  //       window -- not the manual-arm value (4, correct for this burst),
-  //       but matching a DIFFERENT, smaller allocation this test's
-  //       downstream content schedules elsewhere (compare the standalone
-  //       ana/sim bring-up session's own "grant_size_mux=1" auto-arm
-  //       observation). This means the automatic, SOP-engine-derived arm
-  //       has ALREADY re-armed the bit-aligner with an unrelated grant's
-  //       size by the time this real burst physically arrives, overwriting
-  //       the correct manual-armed config -- i.e. the same "automatic arm
-  //       eventually fires and clobbers a still-relevant manual arm"
-  //       failure mode already solved once for ana/rtl (see
-  //       ana/doc/XGSPON_ANALYZER_FPGA_CORE.md's "Manual US arm"), but
-  //       unsolved here in olt/rtl/xgspon_olt_top.sv for a THIRD capture --
-  //       olt/rtl's own manual-arm path only ever fires once, off a single
-  //       testbench RX_START pulse near t=986000ps, with nothing re-arming
-  //       it (correctly) for subsequent real bursts the way Stage A's own
-  //       2nd burst happened to still be covered by it.
-  //   (b) More fundamentally: dut_onu2.gth_i.userdata_tx_in itself reads
-  //       32'h0 for the entire ~130+ cycle window sampled, even though
-  //       dut_onu2.phy_encap_tvalid is continuously 1 -- i.e. the problem is
-  //       not the medium, the combiner mux (onu2_mux_select/onu2_mux_hold
-  //       both confirmed correctly selecting ONU2 throughout), or the OLT's
-  //       receiver at all. ONU2's OWN xgspon_onu_phy_encap output is zero
-  //       while asserting tvalid. Leading hypothesis, not yet checked: real,
-  //       unneutralized PLOAM content in whichever ds_frame.hex line Stage R
-  //       reuses for this round's frame (frame index 3 in the run that
-  //       produced this data) -- copy_safe_other_slots() (see its own
-  //       comment above) only neutralizes the BWmap allocation slots (byte
-  //       offsets 12-67), not the 48-byte PLOAM section (offsets 68-115).
-  //       doc/XCELIUM_SELF_CHECKING_SIMULATION.md's "Activation overlays"
-  //       table documents ds_frame.hex's real (unmodified) frame 3 as
-  //       carrying a real Assign_ONU-ID PLOAM message; whether some message
-  //       in that real, still-flowing PLOAM content is corrupting ONU2's
-  //       active_preamble/active_delimiter/profile_* state (all populated
-  //       from PLOAM Burst_Profile content per xgspon_onu_phy_encap.sv) has
-  //       not been confirmed -- the next step is checking
-  //       dut_onu2.u_onu_phy_encap.active_preamble/active_delimiter/
-  //       active_burst_profile directly during this same window, and/or
-  //       extending copy_safe_other_slots()-style neutralization to the
-  //       PLOAM section the same way it already covers the BWmap section.
+  // RESOLVED (this session): Stage R's third real upstream burst now
+  // captures bit-exact. The investigation above (kept for history) found
+  // two independent, both-real contributing bugs on top of the two already
+  // described (apply_frame_overlay/neutralize + xgspon_medium_model.sv
+  // tuser drop):
+  //   (a) olt_us_monitor's own internal re-arm (see its own comment) only
+  //       arms the OLT's NEXT capture slot right after a capture made
+  //       *within that same call*. Stage A's initial fork launched it with
+  //       expected_count=EXPECTED_US_BURSTS(2); once burst #2 landed, the
+  //       loop exited without arming a slot for a possible burst #3 -- it
+  //       had no way to know Stage R would need one. The later, separate
+  //       olt_us_monitor(TOTAL_US_BURSTS) call then started a fresh task
+  //       instance already past that slot, so it just waited -- forever --
+  //       for a burst nothing had manually armed. With no manual rx_arm
+  //       pulse, the bit aligner's only remaining arm source was the
+  //       automatic, ONU-admission-unaware SOP-engine path
+  //       (grant_arm_auto), which duly fired on unrelated real BWmap
+  //       content already flowing from Stage A's own frames and clobbered
+  //       grant_size/active_delimiter with the wrong values (confirmed via
+  //       DEBUG_STAGE_R arm-event tracing: exactly two rx_arm=1 pulses in
+  //       the whole run, both from Stage A, none for round 0). Fixed with
+  //       an explicit re-arm write (mirroring the task's own internal one)
+  //       right before the Stage R fork -- see the "ROOT CAUSE FOUND" note
+  //       at that call site. Separately, olt/rtl/xgspon_olt_top.sv's new
+  //       manual_dominant sticky-arm (see its own comment there) closes the
+  //       general version of this hazard in the RTL itself, so a real
+  //       manual arm can no longer be clobbered by grant_arm_auto for as
+  //       long as the armed-for capture is still pending.
+  //   (b) dut_onu2.gth_i.userdata_tx_in reading 32'h0 while
+  //       phy_encap_tvalid=1 traced to frame 3's real, unneutralized PLOAM
+  //       section: it carries a genuine Burst_Profile PLOAM message
+  //       (msg type 8'h01, broadcast onu_id=0x3FE) that both ONUs correctly
+  //       apply per xgspon_onu_ploam_engine.sv, replacing profile 0's
+  //       preamble/delimiter/repeat-count with different real values than
+  //       the reset defaults the OLT's one-time manual-arm register write
+  //       was configured against (confirmed via a direct probe on
+  //       dut_onu2.u_onu_phy_encap.active_preamble/active_delimiter
+  //       changing at the exact moment frame 3's PLOAM section decodes).
+  //       Fixed the same way as other_slots_template: reuse frame 1's own
+  //       real, already-proven-safe PLOAM bytes verbatim -- see
+  //       copy_safe_ploam_section()'s own comment above.
+  // Verified across 5 distinct +ntb_random_seed values plus the default
+  // seed, all bit-exact, with no regression to Stage A, olt/sim, onu/sim,
+  // or ana/sim. STAGE_R_ROUNDS>1 was tried and currently hangs -- frames
+  // 4/5 (ds_frame.hex) carry their own distinct real content that would
+  // need the same per-frame vetting/neutralization done here for frame 3;
+  // left as a follow-up, not attempted further this session.
   // ------------------------------------------------------------------
   integer dbg_round0_dump_n = 0;
   integer dbg_round0_rise_count = 0;
@@ -1145,15 +1115,60 @@ module tb_xgspon_system;
     end
     dbg_round0_onu2_was_active = dut_onu2.phy_encap_tvalid;
     if (dbg_round0_dump_n >= 1 && dbg_round0_dump_n <= 200) begin
-      $display("[%0t] DBG round0 medium: onu1_active=%0d onu2_active=%0d mux_sel=%0d mux_hold=%0d onu2_txdata=%08h gth_rx_data=%08h rst=%0d state=%0d found_match=%0d active_delim=%016h active_delim_len=%0d grant_size=%0d locked=%0d",
+      $display("[%0t] DBG round0 medium: onu1_active=%0d onu2_active=%0d mux_sel=%0d mux_hold=%0d onu2_txdata=%08h gth_rx_data=%08h rst=%0d state=%0d found_match=%0d active_delim=%016h active_delim_len=%0d grant_size=%0d locked=%0d man_dom=%0d rx_arm=%0d auto_arm=%0d",
                  $time, dut_onu1.phy_encap_tvalid, dut_onu2.phy_encap_tvalid,
                  onu2_mux_select, onu2_mux_hold, dut_onu2.gth_i.userdata_tx_in, dut_olt.gth_rx_data,
                  dut_olt.bit_aligner_i.rst, dut_olt.bit_aligner_i.state,
                  dut_olt.bit_aligner_i.found_match, dut_olt.bit_aligner_i.active_delimiter,
                  dut_olt.bit_aligner_i.active_delimiter_length,
-                 dut_olt.bit_aligner_i.grant_size, dut_olt.bit_aligner_i.locked);
+                 dut_olt.bit_aligner_i.grant_size, dut_olt.bit_aligner_i.locked,
+                 dut_olt.manual_dominant, dut_olt.rx_arm, dut_olt.grant_arm_auto);
       dbg_round0_dump_n = dbg_round0_dump_n + 1;
     end
+  end
+  // Untriggered, unwindowed trace of every rx_arm/grant_arm_auto pulse and
+  // every manual_dominant transition, from t=0, to see the full sequence of
+  // arm events relative to the real burst (the windowed dump above only
+  // starts after ONU2's 2nd tvalid rising edge, which may be AFTER the
+  // clobber already happened).
+  always @(posedge dut_olt.rx_usrclk) begin
+    if (dut_olt.rx_arm || dut_olt.grant_arm_auto)
+      $display("[%0t] DBG arm-event: rx_arm=%0d grant_arm_auto=%0d man_dom=%0d grant_size_manual=%0d grant_data_rx_size=%0d locked=%0d",
+                $time, dut_olt.rx_arm, dut_olt.grant_arm_auto, dut_olt.manual_dominant,
+                dut_olt.rx_grant_size_manual, dut_olt.grant_data_rx[15:0], dut_olt.rx_locked);
+  end
+  reg dbg_man_dom_d1;
+  always @(posedge dut_olt.rx_usrclk) begin
+    dbg_man_dom_d1 <= dut_olt.manual_dominant;
+    if (dut_olt.manual_dominant !== dbg_man_dom_d1)
+      $display("[%0t] DBG man_dom transition: %0d -> %0d (rx_locked=%0d)",
+                $time, dbg_man_dom_d1, dut_olt.manual_dominant, dut_olt.rx_locked);
+  end
+  // Trace every complete PLOAM message ONU2's ploam engine decodes, plus
+  // ONU2's own phy_encap active_preamble/active_burst_profile, to check
+  // whether frame 3's real (unneutralized) PLOAM content is corrupting
+  // ONU2's burst-profile table via the Burst_Profile (msg type 8'h01) path.
+  always @(posedge dut_onu2.rx_usrclk) begin
+    if (dut_onu2.u_onu_ploam_engine.in_fire &&
+        dut_onu2.u_onu_ploam_engine.ploam_beat_cnt == 4'd11)
+      $display("[%0t] DBG onu2 PLOAM msg: type=%02h onu_id=%03h my_onu_id=%03h bp_tvalid=%0d",
+                $time, dut_onu2.u_onu_ploam_engine.in_ploam_type,
+                dut_onu2.u_onu_ploam_engine.in_onu_id,
+                dut_onu2.u_onu_ploam_engine.onu_id,
+                dut_onu2.u_onu_ploam_engine.s_axis_fifo_burst_profile_tvalid);
+  end
+  logic [63:0] dbg_onu2_preamble_d1, dbg_onu2_delim_d1;
+  always @(posedge dut_onu2.tx_usrclk) begin
+    dbg_onu2_preamble_d1 <= dut_onu2.u_onu_phy_encap.active_preamble;
+    dbg_onu2_delim_d1    <= dut_onu2.u_onu_phy_encap.active_delimiter;
+    if (dut_onu2.u_onu_phy_encap.active_preamble !== dbg_onu2_preamble_d1 ||
+        dut_onu2.u_onu_phy_encap.active_delimiter !== dbg_onu2_delim_d1)
+      $display("[%0t] DBG onu2 active_preamble/delim changed: preamble=%016h delim=%016h burst_profile=%0d preamble_cnt=%0d delim_len=%0d",
+                $time, dut_onu2.u_onu_phy_encap.active_preamble,
+                dut_onu2.u_onu_phy_encap.active_delimiter,
+                dut_onu2.u_onu_phy_encap.active_burst_profile,
+                dut_onu2.u_onu_phy_encap.active_preamble_count,
+                dut_onu2.u_onu_phy_encap.active_delimiter_length);
   end
 `endif
   // Cycle-by-cycle medium/aligner dump over ONU2's real burst window, plus a
@@ -1434,7 +1449,7 @@ module tb_xgspon_system;
   // for STAGE_R_ROUNDS fresh records each, reusing the same base addresses
   // since Stage A's own records were already read out and scored by then).
   // ==========================================================================
-  localparam integer STAGE_R_ROUNDS       = 0;
+  localparam integer STAGE_R_ROUNDS       = 1;
   localparam integer TOTAL_US_BURSTS      = EXPECTED_US_BURSTS + STAGE_R_ROUNDS;
   localparam integer TOTAL_ONU1_DS        = NUM_FRAMES + STAGE_R_ROUNDS;
   localparam integer TOTAL_ONU2_DS        = (NUM_FRAMES - 1) + STAGE_R_ROUNDS;
@@ -1495,6 +1510,40 @@ module tb_xgspon_system;
     begin
       for (k = 0; k < 56; k = k + 1)
         ds_frame_final[12 + k] = other_slots_template[k];
+    end
+  endtask
+
+  // ROOT CAUSE FOUND AND FIXED (this session): frame 3's real PLOAM section
+  // (bytes 68-115, the one field copy_safe_other_slots() never touched --
+  // see its own comment for why the BWmap slots alone weren't enough)
+  // carries a genuine, real Burst_Profile PLOAM message (msg type 8'h01,
+  // broadcast onu_id=0x3FE) that both ONUs correctly and legitimately apply
+  // per xgspon_onu_ploam_engine.sv's "Deactivate_ONU-ID"-mislabeled (it is
+  // actually the Burst_Profile handler; the RTL comment/case label is
+  // stale) case -- this REPLACES profile 0's preamble/delimiter/repeat-count
+  // with different real values than the reset defaults Stage A's own OLT-
+  // side manual-arm register was configured against (confirmed via a
+  // targeted probe on dut_onu2.u_onu_phy_encap.active_preamble/
+  // active_delimiter: changes from bb521e2600000000/a37670c900000000,
+  // preamble_cnt=64 to 00000000bb521e26/000000004bde1b90, preamble_cnt=40
+  // at the exact moment frame 3's PLOAM section is decoded, t=218989000).
+  // ONU2 then correctly transmits its Stage R burst using the NEW profile
+  // -- but since active_preamble_length stays <=4, the output mux selects
+  // active_preamble[63:32], which is now 0 (the halves effectively swapped
+  // by the new value) -- explaining the observed constant-zero
+  // gth_i.userdata_tx_in, and the OLT's bit aligner (armed with the OLD/
+  // default delimiter via a one-time testbench AXI register write, never
+  // resynced to profile changes) never finds a match. Same fix philosophy
+  // as other_slots_template: reuse frame 1's own real, already-proven-safe
+  // PLOAM bytes verbatim (no message-content-dependent length/count field
+  // needs recomputing -- HLend's PLOAM_cnt stays "1 message" either way)
+  // instead of frame 3's own differing PLOAM section.
+  byte unsigned ploam_section_template[0:47]; // bytes 68-115 (48B), from frame 1's real content
+  task automatic copy_safe_ploam_section();
+    integer k;
+    begin
+      for (k = 0; k < 48; k = k + 1)
+        ds_frame_final[68 + k] = ploam_section_template[k];
     end
   endtask
 
@@ -1615,6 +1664,8 @@ module tb_xgspon_system;
     // ana/rtl drain-gating fix together, not either alone.
     for (i = 0; i < 56; i = i + 1)
       other_slots_template[i] = ds_golden_header[0][12 + i];
+    for (i = 0; i < 48; i = i + 1)
+      ploam_section_template[i] = ds_golden_header[0][68 + i];
 
     // ------------------------------------------------------------------
     // Stage R frames (NUM_FRAMES+1..NUM_FRAMES+STAGE_R_ROUNDS) are built
@@ -1643,6 +1694,7 @@ module tb_xgspon_system;
       load_next_ds_frame_line(fidx);
       apply_frame_overlay(fidx);
       copy_safe_other_slots(); // slot 0 is this round's only real grant; see task comment
+      copy_safe_ploam_section(); // neutralize frame 3's real Burst_Profile PLOAM message; see task comment
       for (i = 0; i < FS_FRAME_LEN; i = i + 1)
         olt_mem[OLT_TX_ADDR + (fidx-1)*FS_FRAME_LEN + i] = ds_frame_final[i];
       for (i = 0; i < DS_HEADER_BYTES; i = i + 1)
@@ -1993,24 +2045,44 @@ module tb_xgspon_system;
       bit sr_ana_ds_match, sr_ana_us_match;
       logic [31:0] sr_wd;
 
-      // Arm ONU2's TX with round 0's random payload. The OLT's upstream
-      // capture for round 0 was already register-armed early (right after
-      // Stage A's own capture-wait resolved, well before Stage A's scoring/
-      // banner even ran -- see that write's own comment for why timing
-      // matters here). ONU1/ONU2's downstream capture DMAs stopped
-      // re-arming once they hit Stage A's own targets (NUM_FRAMES/
-      // NUM_FRAMES-1); re-arm them now (harmless to do so late -- unlike
-      // the OLT's upstream capture, nothing here races an automatic
-      // SOP-engine-derived arm -- see Stage A's own initial fork comment
-      // above) and re-fork the two DS monitors with their FINAL totals so
-      // they pick up Stage R's captures as they land (each one's own
-      // `while (count<expected)` loop safely continues from wherever its
-      // own capture_count already sits). olt_us_monitor is NOT re-forked
-      // here -- it is already running continuously from Stage A's own
-      // initial fork (launched there with TOTAL_US_BURSTS) and will pick up
-      // round 0's capture on its own.
+      // Arm ONU2's TX with round 0's random payload. ONU1/ONU2's downstream
+      // capture DMAs stopped re-arming once they hit Stage A's own targets
+      // (NUM_FRAMES/NUM_FRAMES-1); re-arm them now (harmless to do so late
+      // -- unlike the OLT's upstream capture, nothing here races an
+      // automatic SOP-engine-derived arm -- see Stage A's own initial fork
+      // comment above) and re-fork the two DS monitors with their FINAL
+      // totals so they pick up Stage R's captures as they land (each one's
+      // own `while (count<expected)` loop safely continues from wherever
+      // its own capture_count already sits).
+      //
+      // ROOT CAUSE FOUND (this session): olt_us_monitor's own internal
+      // `while (us_capture_count < expected_count)` loop only re-arms the
+      // OLT's manual RX_START for the *next slot after a capture it just
+      // made inside that same call* -- see its "if (us_capture_count <
+      // expected_count) ... re-arm" block. Stage A's own initial fork
+      // launched it with expected_count=EXPECTED_US_BURSTS (2), so once
+      // burst #2 was captured, us_capture_count(2)==expected_count(2) and
+      // the loop exited WITHOUT arming a slot for a possible burst #3 --
+      // there was no way for that call to know Stage R would need one. The
+      // second call below (olt_us_monitor(TOTAL_US_BURSTS)) then starts a
+      // brand-new task instance with us_capture_count(2) already <
+      // TOTAL_US_BURSTS(3), so it immediately waits for burst #3's rx_done
+      // -- but nothing ever pulsed manual rx_arm for it, so the bit
+      // aligner's only remaining arm source was the automatic, ONU-admission
+      // -unaware SOP-engine path (grant_arm_auto), which duly fired on
+      // unrelated real BWmap content already flowing from Stage A's own
+      // frames and clobbered grant_size/active_delimiter with the wrong
+      // values (confirmed via DEBUG_STAGE_R arm-event tracing: exactly two
+      // rx_arm=1 pulses in the whole run, both from Stage A, none for round
+      // 0). Fix: explicitly re-arm the OLT's next capture slot here, before
+      // handing off to the TOTAL_US_BURSTS-targeted olt_us_monitor call,
+      // mirroring the task's own internal re-arm write exactly.
       onu1_axil_write(12'h008, 32'h1 | 32'h8); // enable + rx_start (re-arm DS capture)
       onu2_axil_write(12'h008, 32'h1 | 32'h8); // enable + rx_start (re-arm DS capture)
+      olt_axil_write(12'h030, (OLT_RX_BASE + us_capture_count * US_CAPTURE_SLOT_BYTES));
+      olt_axil_write(12'h034, 32'h0);
+      olt_axil_write(12'h038, us_next_capture_bytes);
+      olt_axil_write(12'h008, 32'h1 | 32'h8); // enable + rx_start (re-arm US capture for round 0)
       for (sw = 0; sw < UPSTREAM_PAYLOAD_WORDS; sw = sw + 1) begin
         sr_wd = stage_r_payload[0][sw];
         onu2_mem[ONU2_TX_ADDR + sw*4]   = sr_wd[7:0];

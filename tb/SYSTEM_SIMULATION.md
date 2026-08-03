@@ -321,18 +321,20 @@ there too. This work matches that same boundary for the features it
 *does* implement; the remaining checklist items above are genuinely new
 scoreboard/stimulus infrastructure, not integration gaps in the ported RTL.
 
-## Stage R: randomized additional rounds (in progress, not yet passing)
+## Stage R: randomized additional rounds
 
-A second phase, "Stage R", was added after Stage A to exercise multiple
-rounds of additional real traffic with **randomized payload content**,
-checked with the same bit-exact rigor as Stage A. Being fully honest about
-where this stands: **Stage R does not currently pass** — it ships disabled
-(`STAGE_R_ROUNDS = 0`, printing a trivial `STAGE R TEST PASSED: rounds=0/0`)
-because a genuine, reproducible issue in the round-trip for a *third* real
-upstream burst was not root-caused within the session that built this. Stage
-A itself is completely unaffected and unmodified in behavior; every check
-above still passes exactly as documented. This section records what was
-built, what was found, and exactly where a follow-up session should pick up.
+A second phase, "Stage R", runs after Stage A to exercise an additional
+round of real traffic with **randomized payload content**, checked with the
+same bit-exact rigor as Stage A. **Stage R passes** (`STAGE_R_ROUNDS = 1`),
+verified bit-exact across the default seed and 5 additional
+`+ntb_random_seed=<N>` values, with no regression to Stage A or to any of
+the three standalone regressions (`olt/sim`, `onu/sim`, `ana/sim`). Getting
+here required fixing two genuine, independently-confirmed RTL/testbench bugs
+on top of the three found during initial bring-up — see "The two bugs that
+were blocking a third capture" below. `STAGE_R_ROUNDS > 1` was tried and
+currently hangs (see "Known limitation" below) — the passing configuration
+covers exactly one additional round. This section records what was built,
+what was found, and how it was fixed.
 
 ### Architecture as built
 
@@ -426,7 +428,8 @@ below:
    reads capture indices `0..NUM_FRAMES-1`, and each background monitor
    task only re-arms its DMA once its own previous capture is actually in
    hand, so nothing races ahead of Stage A's own scoring/banner).
-4. Also found and fixed but *not* the reason Stage R still fails: the
+4. Also found and fixed, but only a partial mitigation on its own (see bug 5
+   below for the real fix): the
    OLT's SOP-engine-derived automatic bit-aligner arm can be clobbered by
    an unrelated, structurally-valid-but-inadmissible allocation entry
    elsewhere in an *earlier* frame (specifically frame 2's own real slot 4,
@@ -439,85 +442,85 @@ below:
    through the real burst window — but doing so does not, by itself, fix
    issue below.
 
-### The remaining, unresolved issue
+### The two bugs that were blocking a third capture
 
-With bugs 1-4 above all fixed, ONU2's second real upstream burst (round 0)
-is confirmed, by direct hierarchical probing (temporary, debug-only,
-`` `ifdef DEBUG_STAGE_R``-gated instrumentation left in `tb_xgspon_system.sv`
-for whoever continues this), to:
+With bugs 1-4 above fixed, ONU2's real third upstream burst (Stage R's round
+0) still failed to capture — the *first* time in this project's history a
+THIRD real upstream capture had ever been exercised (Stage A only ever
+proves two). Direct hierarchical probing (temporary,
+`` `ifdef DEBUG_STAGE_R``-gated instrumentation, still left in
+`tb_xgspon_system.sv`, harmless with the define undefined as in a normal
+run) found two independent, both-real root causes:
 
-- physically reach `dut_olt.gth_rx_data` correctly — the captured payload
-  words matched the known-random content bit-for-bit at the point they
-  cross the medium;
-- have `dut_olt.bit_aligner_i.grant_size` and `.active_delimiter` correctly
-  armed (`4` / `a37670c900000000`, identical to every one of Stage A's own
-  successful captures) throughout the entire real burst transmission
-  window;
+5. **`olt/rtl/xgspon_olt_top.sv` — a manual arm could be silently clobbered
+   by a later, unrelated automatic arm.** The SOP-engine-derived automatic
+   bit-aligner arm (`grant_arm_auto`) fires on *any* structurally-valid
+   BWmap allocation regardless of ONU admission state, including content in
+   Stage A's own real frames. A manual arm (from the testbench's `RX_START`
+   register write) had no protection against being overwritten by a later
+   automatic-arm pulse for an unrelated, smaller allocation — confirmed via
+   `dut_olt.bit_aligner_i.grant_size` reading `1` instead of the correct
+   `4` during the real burst window. Fixed with a `manual_dominant`
+   sticky-arm latch: once a manual `rx_arm` fires, further
+   `grant_arm_auto` pulses are gated off until the armed-for capture
+   actually completes (`rx_locked` falling edge), mirroring the priority-mux
+   fix already applied once for `ana/rtl` (see
+   `ana/doc/XGSPON_ANALYZER_FPGA_CORE.md`'s "Manual US arm"). Verified this
+   introduces no regression to the standalone `olt/sim` regression or to
+   Stage A.
+6. **`tb_xgspon_system.sv` — `olt_us_monitor`'s own internal re-arm only
+   covers captures made *within the same call*.** Its
+   `while (us_capture_count < expected_count)` loop re-arms the OLT's next
+   capture slot right after a capture, but only if a next one is still
+   expected *by that call's own `expected_count`*. Stage A's initial fork
+   launched it with `expected_count=EXPECTED_US_BURSTS` (2); once burst #2
+   landed, the loop exited without arming a slot for a possible burst #3 —
+   it had no way to know Stage R would need one. The later, separate
+   `olt_us_monitor(TOTAL_US_BURSTS)` call then started a *fresh* task
+   instance already past that slot, so it simply waited — forever — for a
+   burst nothing had manually armed. Confirmed via arm-event tracing:
+   exactly two `rx_arm=1` pulses in the whole run, both from Stage A, none
+   for Stage R's round. With no manual arm, bug 5's automatic-arm clobber
+   was free to reach the bit aligner unopposed. Fixed with an explicit
+   re-arm write, mirroring the task's own internal one, immediately before
+   the Stage R fork.
 
-and yet `dut_olt.bit_aligner_i.found_match` never once evaluates true
-during that window, so `state` never leaves `ST_SEARCH` and the burst is
-never captured — the OLT's own capture DMA instead eventually latches onto
-an unrelated, later, spuriously-matching pattern (wrong delimiter,
-non-zero `lock_offset`), corrupting the record. This is the *first* time in
-this project's history a THIRD real upstream capture has ever been
-exercised — Stage A only ever proves two.
+A third, separately-confirmed real issue surfaced along the way but turned
+out **not** to be a blocker for this specific scenario, and was fixed
+independently:
 
-**Follow-up investigation (same day, after the above was written)** found
-two things that narrow this considerably and partially supersede the
-"payload words matched"/"grant_size correctly armed" notes above (those
-checks evidently sampled a different point in the pipeline or a different
-run than this one):
+7. **`onu/rtl/xgspon_onu_phy_encap.sv`'s output reading zero, traced to
+   frame 3's real, unneutralized PLOAM content.** `dut_onu2.gth_i.userdata_tx_in`
+   read `32'h0` for the entire sampled burst window even with
+   `phy_encap_tvalid=1` and the medium/combiner confirmed correctly routing
+   ONU2. Root cause: `ds_frame.hex`'s real, unmodified frame 3 — reused
+   verbatim for Stage R's round — carries a genuine `Burst_Profile` PLOAM
+   message (msg type `8'h01`, broadcast `onu_id=0x3FE`) that both ONUs
+   correctly apply per `xgspon_onu_ploam_engine.sv`, replacing profile 0's
+   preamble/delimiter/repeat-count with different real values than the
+   reset defaults. Confirmed via a direct probe on
+   `dut_onu2.u_onu_phy_encap.active_preamble`/`active_delimiter` changing
+   at the exact moment frame 3's PLOAM section decodes (from
+   `bb521e2600000000`/`a37670c900000000`, preamble count 64, to
+   `00000000bb521e26`/`000000004bde1b90`, preamble count 40) — with
+   `active_preamble_length<=4`, the output mux then selects
+   `active_preamble[63:32]`, which is now `0`. Fixed the same way as
+   `other_slots_template` (bug 1): `copy_safe_ploam_section()` overwrites
+   the reused frame's 48-byte PLOAM section (offsets 68-115) with frame 1's
+   own real, already-proven-safe PLOAM bytes, verbatim — no length/count
+   field needs recomputing, since HLend's PLOAM message count is unchanged
+   either way.
 
-- `dut_olt.bit_aligner_i.grant_size` reads **1**, not 4, throughout the
-  real burst window — not the manual-arm value, but a *different*, smaller
-  allocation this stimulus schedules elsewhere. The automatic,
-  SOP-engine-derived arm (`grant_arm_auto`) has already re-armed the
-  bit-aligner with an unrelated grant's size by the time this burst
-  physically arrives, silently overwriting the still-relevant manual-armed
-  config. This is the same "automatic arm eventually fires and clobbers a
-  still-relevant manual arm" failure mode already solved once, for
-  `ana/rtl` (see `ana/doc/XGSPON_ANALYZER_FPGA_CORE.md`'s "Manual US arm")
-  — unsolved here for `olt/rtl/xgspon_olt_top.sv`, whose manual-arm path
-  only ever fires once, off a single testbench `RX_START` pulse near
-  t=986000ps, with nothing re-arming it for subsequent bursts. Stage A's
-  own second burst happens to still fall inside that one-shot manual arm's
-  validity window; a third burst does not.
-- More fundamentally: widening the debug print to also show
-  `dut_onu2.gth_i.userdata_tx_in` (ONU2's own transmitted word, *before*
-  the medium/combiner touches it at all) shows it reading `32'h0` for the
-  entire sampled window, even though `dut_onu2.phy_encap_tvalid` is
-  continuously `1`. The medium and combiner are exonerated —
-  `onu2_mux_select`/`onu2_mux_hold` are both confirmed correctly selecting
-  ONU2 throughout. The zero data originates *inside* ONU2's own
-  `xgspon_onu_phy_encap`. Leading hypothesis, not yet checked: real,
-  unneutralized PLOAM content in whichever `ds_frame.hex` line this round
-  reuses (frame index 3 in the run that produced this data).
-  `copy_safe_other_slots()` (see its own comment in `tb_xgspon_system.sv`)
-  neutralizes only the BWmap allocation slots (byte offsets 12-67), not the
-  48-byte PLOAM section (offsets 68-115) — `doc/XCELIUM_SELF_CHECKING_SIMULATION.md`'s
-  "Activation overlays" table documents `ds_frame.hex`'s real, unmodified
-  frame 3 as carrying a real `Assign_ONU-ID` PLOAM message. Whether that
-  (or other real PLOAM content still flowing through) is corrupting ONU2's
-  `active_preamble`/`active_delimiter`/`profile_*` state — all populated
-  from PLOAM `Burst_Profile` content per `xgspon_onu_phy_encap.sv` — has
-  not been confirmed.
+### Known limitation
 
-**Recommended next steps** for whoever picks this up, in order:
-(a) re-enable `STAGE_R_ROUNDS=1` and the `` `ifdef DEBUG_STAGE_R``/
-`` `ifdef DEBUG_STALL`` instrumentation already in the file (the failure is
-fully deterministic given the fixed default seed) — the widened debug print
-described above is already in place; (b) probe
-`dut_onu2.u_onu_phy_encap.active_preamble`/`active_delimiter`/
-`active_burst_profile` directly during the same window to confirm or rule
-out the PLOAM-corruption hypothesis, and if confirmed, extend
-`copy_safe_other_slots()`-style neutralization to the PLOAM section the
-same way it already covers the BWmap section; (c) separately,
-`olt/rtl/xgspon_olt_top.sv`'s manual-arm path needs to either re-arm for
-each new burst (not just once, near simulation start) or the automatic
-path's clobbering needs the same priority-mux fix already applied in
-`ana/rtl/xgspon_ana_top.sv` — likely necessary regardless of whether (b)
-resolves the zero-payload finding, since a wrong `grant_size` would corrupt
-the capture even with correct payload content.
+`STAGE_R_ROUNDS > 1` currently hangs. Frames beyond index 3
+(`NUM_FRAMES + 1 + STAGE_R_ROUNDS - 1`, i.e. frames 4, 5, ... of
+`ds_frame.hex`) each carry their own distinct real PLOAM/BWmap content that
+has not been vetted the way frame 3's was (bugs 1 and 7 above) — the same
+per-frame investigation would need repeating for each additional frame
+`copy_safe_other_slots()`/`copy_safe_ploam_section()` don't already cover
+by construction. Not attempted further; `STAGE_R_ROUNDS=1` is the verified,
+passing configuration.
 
 ## Extending this regression
 
